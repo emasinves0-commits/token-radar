@@ -61,7 +61,7 @@ export function buildRadar(snap: Snapshot): { board: BoardRow[]; data: unknown; 
     // The exit step carries the T-bill comparison: what the same deposit earns risk-free over the horizon,
     // and what the plan nets after that carry. Numbers come from this row's own economics.
     const stepsText = plan.steps.map((st) => stepText(st, DEFAULTS.deposit, DEFAULTS.weeks));
-    const carryLine = ` T-bill check: $${DEFAULTS.deposit.toLocaleString('en-US')} in 4% T-bills earns $${e.carry.toFixed(2)} over ${DEFAULTS.weeks} weeks; this plan nets $${e.net.toFixed(2)} after that carry (${e.verdict}).`;
+    const carryLine = ` T-bill check: $${DEFAULTS.deposit.toLocaleString('en-US')} in 4% T-bills earns $${e.carry.toFixed(2)} over ${DEFAULTS.weeks} weeks; this plan nets $${e.net.toFixed(2)} after that carry (${e.verdict}). Sensitivity: at half the implied token value it nets $${e.netHalf.toFixed(2)} (${e.verdictHalf}).`;
     stepsText[stepsText.length - 1] = `${stepsText[stepsText.length - 1]}${carryLine}`.slice(0, 600);
     board.push({
       slug: p.slug, name: p.name, rank, implied_value_usd: s.implied, farm_steps: stepsText,
