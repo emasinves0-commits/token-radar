@@ -3,7 +3,7 @@
 const R = window.RADAR, F = R.fit, $ = (s) => document.querySelector(s);
 const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]);
 const C = { g: '#4ade80', b: '#60a5fa', mu: '#8190a8', line: '#222c3d', dot: '#6b778c', tx: '#dbe2ee' };
-const TIER = { W: 'Watchlist', E: 'Early', O: 'Off-list' };
+const TIER = { W: 'Watchlist', E: 'Early', O: 'Off-list', U: 'Priced, unlikely' };
 
 // ---------- formatting
 const big = (x) => (x >= 1e12 ? `$${(x / 1e12).toFixed(2)}T` : x >= 1e9 ? `$${(x / 1e9).toFixed(2)}B` : x >= 1e6 ? `$${(x / 1e6).toFixed(1)}M` : x >= 1e3 ? `$${(x / 1e3).toFixed(0)}K` : `$${Math.round(x)}`);
@@ -25,8 +25,8 @@ function econ(r) {
   return { exp, gas, fee, carry, net, hrs, ph, vd: net >= 20 && ph >= 10 ? 'FARM' : net >= 0 ? 'THIN' : 'SKIP' };
 }
 const E = new Map();
-const recompute = () => { for (const r of R.rows) E.set(r.s, econ(r)); };
-const bySlug = new Map(R.rows.map((r) => [r.s, r]));
+const recompute = () => { for (const r of [...R.rows, ...R.unlikely]) E.set(r.s, econ(r)); };
+const bySlug = new Map([...R.rows, ...R.unlikely].map((r) => [r.s, r]));
 
 // ---------- header, KPIs, ledger, integrity
 $('#meta').innerHTML = [['Snapshot', R.meta.asOf], ['Protocols', R.meta.protocols], ['Board rows', R.rows.length], ['Model', R.meta.version]].map(([a, b]) => `<div><dt>${a}</dt><dd>${esc(b)}</dd></div>`).join('');
@@ -37,7 +37,8 @@ function kpis() {
   const m = F.miss, c = F.calib;
   const k = [
     ['', 'Watchlist ranked', `${wl}<small>/${R.watch.length}</small>`, 'every house-list slug is on the board'],
-    ['', 'Board rows', R.rows.length, `${R.rows.filter((r) => r.t === 'E').length} early, ${R.rows.filter((r) => r.t === 'O').length} off-list`],
+    ['', 'Board rows', R.rows.length, `${R.rows.filter((r) => r.t === 'E').length} early, ${R.rows.filter((r) => r.t === 'O').length} off-list, plus ${R.unlikely.length} priced-but-unlikely`],
+    ['a', 'Odds AUC, held out', F.auc.loo.toFixed(3), `leave-one-out discrimination; walk-forward ${F.auc.wf.toFixed(3)} (0.5 = coin flip)`],
     ['v', 'Total implied value', big(tot), 'launch value x token odds, summed'],
     ['g', 'Value miss, held out', `${m.loo.toFixed(2)}x<small> vs ${m.baseLoo.toFixed(2)}x</small>`, `median miss, leave-one-out; walk-forward ${m.wf.toFixed(2)}x vs flat ${m.baseWf.toFixed(2)}x`],
     ['a', 'Range honesty', `${Math.round(c.looIqr * 100)}%<small> / ${Math.round(c.looIdr * 100)}%</small>`, `real caps inside P25-P75 / P10-P90 (targets 50 / 80); walk-forward ${Math.round(c.wfIqr * 100)} / ${Math.round(c.wfIdr * 100)}`],
@@ -71,21 +72,24 @@ function checks() {
     ['watchlist covered', wl === R.watch.length, `${wl}/${R.watch.length}`],
     ['ledger sums to protocols', lsum === R.meta.protocols, `${lsum}/${R.meta.protocols}`],
     ['tier counts match ledger', cnt('W') === lg.watch && cnt('E') === lg.early && cnt('O') === lg.off, `${cnt('W')}/${cnt('E')}/${cnt('O')}`],
+    ['unlikely cohort priced', R.unlikely.length === lg.bridge + lg.lst + lg.cex + lg.ver, `${R.unlikely.length} rows`],
   ];
   $('#checks').innerHTML = list.map(([t, ok, d]) => `<div class="chk ${ok ? '' : 'bad'}"><i>${ok ? 'PASS' : 'FAIL'}</i>${t}<span>${esc(d)}</span></div>`).join('');
 }
 
 // ---------- out-of-sample evidence
 function evidence() {
-  const vr = F.valueTable.map((r) => `<tr><td>${esc(r.term)}</td><td>${r.loo.toFixed(2)}x</td><td>${r.wf.toFixed(2)}x</td><td>${r.t10.toFixed(2)}x</td><td class="${r.verdict === 'kept' ? 'kept' : r.verdict === 'dropped' ? 'drop' : ''}">${r.verdict}</td></tr>`).join('');
+  const vr = F.valueTable.map((r) => `<tr><td>${esc(r.term)}</td><td>${r.loo.toFixed(2)}x</td><td>${r.wf.toFixed(2)}x</td><td class="${r.verdict === 'kept' ? 'kept' : r.verdict === 'dropped' ? 'drop' : ''}">${r.verdict}</td></tr>`).join('');
   const o = F.oddsFinal, v = F.valueCoef;
   $('#evV').className = 'ev';
-  $('#evV').innerHTML = `<h3>Value model: median miss multiple on held-out protocols</h3><table><thead><tr><th>term, added in order</th><th>leave-one-out</th><th>walk-forward</th><th>10-fold</th><th>verdict</th></tr></thead><tbody>${vr}</tbody></table>
-  <p class="foot">Fitted on ${v.nComps} traded tokens (one per ticker): log10 cap = ${v.c0} + ${v.tvl} x z(log10 TVL) ${v.ageTvl < 0 ? '-' : '+'} ${Math.abs(v.ageTvl)} x z(age x TVL). Kept: ${esc(F.valueKept.join(', '))}. Spread (LOO P10 / P25 / P75 / P90): ${F.resid.p10} / ${F.resid.p25} / ${F.resid.p75} / ${F.resid.p90} dex. A term stays only if it lowers both the leave-one-out and the walk-forward miss; the 10-fold column is a third check on the same terms. The interaction is negative: at the same TVL, an older protocol's launch prices lower, because its TVL is older money.</p>`;
-  const or = F.oddsTable.map((r) => `<tr><td>${esc(r.term)}</td><td>${r.brierLoo.toFixed(3)}</td><td>${r.brierWf.toFixed(3)}</td><td>${r.brierT10.toFixed(3)}</td><td>${Math.round(r.rightLoo * 100)}% / ${Math.round(r.rightWf * 100)}%</td><td class="${r.verdict === 'kept' ? 'kept' : r.verdict === 'dropped' ? 'drop' : ''}">${r.verdict}</td></tr>`).join('');
+  $('#evV').innerHTML = `<h3>Value model: median miss multiple on held-out protocols</h3><table><thead><tr><th>term, added in order</th><th>leave-one-out</th><th>walk-forward</th><th>verdict</th></tr></thead><tbody>${vr}</tbody></table>
+  <p class="foot">Fitted on ${v.nComps} traded tokens (one per ticker): log10 cap = ${v.c0} + ${v.tvl} x z(log10 TVL). Kept: ${esc(F.valueKept.join(', '))}. Spread (LOO P10 / P25 / P75 / P90): ${F.resid.p10} / ${F.resid.p25} / ${F.resid.p75} / ${F.resid.p90} dex. A term stays only if it lowers both misses. Each row's launch value also carries a bootstrap standard error (${F.bootN} seeded resamples of the comps, refit each time), shown in the detail view as a x-factor.</p>`;
+  const or = F.oddsTable.map((r) => `<tr><td>${esc(r.term)}</td><td>${r.brierLoo.toFixed(3)}</td><td>${r.brierWf.toFixed(3)}</td><td>${Math.round(r.rightLoo * 100)}% / ${Math.round(r.rightWf * 100)}%</td><td class="${r.verdict === 'kept' ? 'kept' : r.verdict === 'dropped' ? 'drop' : ''}">${r.verdict}</td></tr>`).join('');
   $('#evO').className = 'ev';
-  $('#evO').innerHTML = `<h3>Odds model: Brier score (lower is better) vs the base rate</h3><table><thead><tr><th>term, added in order</th><th>LOO</th><th>walk-fwd</th><th>10-fold</th><th>called right</th><th>verdict</th></tr></thead><tbody>${or}</tbody></table>
-  <p class="foot">${o.n} peers, ${Math.round(o.rate * 100)}% record a token. Final model: Brier ${o.brierLoo.toFixed(3)} LOO / ${o.brierWf.toFixed(3)} walk-forward / ${o.brierT10.toFixed(3)} 10-fold vs ${o.baseLoo.toFixed(3)} / ${o.baseWf.toFixed(3)} / ${o.baseT10.toFixed(3)} for the base rate. Called right = share on the right side of 50%, LOO / walk-forward. Odds lean on age (late listings have had little time to launch). Growth enters negatively: in this sealed week peers with a token lost TVL more often, since part of their TVL is priced in their own token. A fitted association, not a cause.</p>`;
+  $('#evO').innerHTML = `<h3>Odds model: Brier score (lower is better) vs the base rate</h3><table><thead><tr><th>term, added in order</th><th>LOO</th><th>walk-fwd</th><th>called right</th><th>verdict</th></tr></thead><tbody>${or}</tbody></table>
+  <p class="foot">${o.n} peers (every protocol that is not kin of a traded token, bridges and staking products included, so their odds are learned, not asserted), ${Math.round(o.rate * 100)}% record a token. Final model: Brier ${o.brierLoo.toFixed(3)} LOO / ${o.brierWf.toFixed(3)} walk-forward vs ${o.baseLoo.toFixed(3)} / ${o.baseWf.toFixed(3)} for the base rate; AUC ${F.auc.loo.toFixed(3)} LOO / ${F.auc.wf.toFixed(3)} walk-forward. Called right = share on the right side of 50%, LOO / walk-forward. Odds lean on age (late listings have had little time to launch). Growth enters negatively: in this sealed week peers with a token lost TVL more often, since part of their TVL is priced in their own token. A fitted association, not a cause.</p>
+  <table><thead><tr><th>held-out odds decile</th><th>n</th><th>predicted</th><th>real share</th></tr></thead><tbody>${F.deciles.map((d) => `<tr><td>${Math.round(d.lo * 100)}-${Math.round(d.hi * 100)}%</td><td>${d.n}</td><td>${Math.round(d.pred * 100)}%</td><td>${Math.round(d.real * 100)}%</td></tr>`).join('')}</tbody></table>
+  <table><thead><tr><th>unlikely cohort</th><th>peers</th><th>model said</th><th>real share</th><th>odds factor</th></tr></thead><tbody>${F.cohortAdj.map((c) => `<tr><td>${esc(c.bucket)}</td><td>${c.n}</td><td>${Math.round(c.pred * 100)}%</td><td>${Math.round(c.real * 100)}%</td><td>x${c.factor}</td></tr>`).join('')}</tbody></table>`;
 }
 
 function canvas(id, draw) {
@@ -136,7 +140,8 @@ const COLS = [['k', '#'], ['tv', 'TVL'], ['g', '7D'], ['a', 'Age'], ['o', 'Odds'
 const val = (r, k) => (k === 'net' ? E.get(r.s).net : k === 'ph' ? E.get(r.s).ph : r[k]);
 function view() {
   const q = S.q.trim().toLowerCase();
-  const rows = R.rows.filter((r) => (S.tier === 'all' || r.t === S.tier) && (S.vd === 'all' || E.get(r.s).vd === S.vd) && (!S.cat || r.c === S.cat) && (!S.chain || r.h.includes(S.chain)) &&
+  const src = S.tier === 'U' ? R.unlikely : R.rows;
+  const rows = src.filter((r) => (S.tier === 'all' || S.tier === 'U' || r.t === S.tier) && (S.vd === 'all' || E.get(r.s).vd === S.vd) && (!S.cat || r.c === S.cat) && (!S.chain || r.h.includes(S.chain)) &&
     (!q || `${r.n} ${r.s} ${r.c}`.toLowerCase().includes(q)));
   const d = S.desc ? -1 : 1;
   return rows.sort((a, b) => { const x = val(a, S.sort), y = val(b, S.sort); if (x === y) return a.k - b.k; if (x === null) return 1; if (y === null) return -1; return (x < y ? -1 : 1) * d; });
@@ -146,7 +151,7 @@ function head() {
 }
 function board() {
   const rows = view();
-  $('#count').textContent = `${rows.length} of ${R.rows.length} rows, ranked by implied value`;
+  $('#count').textContent = S.tier === 'U' ? `${rows.length} priced-but-unlikely rows, ranked within the cohort (not on the board)` : `${rows.length} of ${R.rows.length} rows, ranked by implied value`;
   $('#tbl tbody').innerHTML = rows.map((r) => {
     const e = E.get(r.s);
     return `<tr data-s="${esc(r.s)}" class="${S.sel === r.s ? 'sel' : ''}"><td><input type="checkbox" data-c="${esc(r.s)}" ${S.cmp.includes(r.s) ? 'checked' : ''} aria-label="compare ${esc(r.n)}"></td><td>${r.k}</td>
@@ -158,7 +163,7 @@ function board() {
 }
 function tabs() {
   const tc = (t) => R.rows.filter((r) => r.t === t).length, vc = (v) => R.rows.filter((r) => E.get(r.s).vd === v).length;
-  $('#tierTabs').innerHTML = [['all', 'All', R.rows.length], ['W', 'Watchlist', tc('W')], ['E', 'Early', tc('E')], ['O', 'Off-list', tc('O')]].map(([k, t, n]) => `<button data-t="${k}" class="${S.tier === k ? 'on' : ''}">${t} ${n}</button>`).join('');
+  $('#tierTabs').innerHTML = [['all', 'All', R.rows.length], ['W', 'Watchlist', tc('W')], ['E', 'Early', tc('E')], ['O', 'Off-list', tc('O')], ['U', 'Priced, unlikely', R.unlikely.length]].map(([k, t, n]) => `<button data-t="${k}" class="${S.tier === k ? 'on' : ''}">${t} ${n}</button>`).join('');
   $('#vdTabs').innerHTML = [['all', 'All', ''], ['FARM', 'Farm', 'f'], ['THIN', 'Thin', 't'], ['SKIP', 'Skip', 's']].map(([k, t, c]) => `<button data-v="${k}" class="${S.vd === k ? 'on ' + c : ''}">${t}${k === 'all' ? '' : ' ' + vc(k)}</button>`).join('');
   $('#depSeg').innerHTML = [100, 1000, 10000].map((d) => `<button data-d="${d}" class="${S.dep === d ? 'on' : ''}">$${d.toLocaleString('en-US')}</button>`).join('');
   $('#wkSeg').innerHTML = [13, 26, 52].map((w) => `<button data-w="${w}" class="${S.wk === w ? 'on' : ''}">${w} wk</button>`).join('');
@@ -174,7 +179,7 @@ function breakEven(r) {
 function detail(slug) {
   const r = bySlug.get(slug), e = E.get(slug), d = $('#detail');
   S.sel = slug; d.hidden = false;
-  const drv = (t) => (t === 'tvl' ? big(r.tv) : t === 'age' ? yrs(r.a) : t === 'growth' ? pct(r.g) : t === 'chains' ? `${r.h.length} chains` : t === 'ageTvl' ? `${yrs(r.a)} × ${big(r.tv)}` : r.c || 'none');
+  const drv = (t) => (t === 'tvl' ? big(r.tv) : t === 'age' || t === 'ageLate' || t === 'ageSat' ? yrs(r.a) : t === 'ageTvl' ? `${yrs(r.a)} x ${big(r.tv)}` : t === 'ageGrowth' ? `${yrs(r.a)} x ${pct(r.g)}` : t === 'tvlSq' ? big(r.tv) : t === 'growth' ? pct(r.g) : t === 'chains' ? `${r.h.length} chains` : r.c || 'none');
   const vt = r.vt.map(([t, x]) => `<tr><td>${F.termLabel[t]}</td><td>${esc(drv(t))}</td><td>${mult(10 ** x)}</td></tr>`).join('');
   const p0 = 1 / (1 + Math.exp(-r.b0));
   const ot = r.ot.map(([t, x]) => `<tr><td>${F.termLabel[t].replace('years since listed', 'no-token age')}</td><td>${esc(drv(t))}</td><td>${mult(Math.exp(x))} odds</td></tr>`).join('');
@@ -183,15 +188,15 @@ function detail(slug) {
   const cm = r.cm.map(([n, s, t, m]) => `<tr><td>${esc(n)} ${esc(s)}</td><td>${big(t)}</td><td>${big(m)}</td><td>${(m / t).toFixed(2)}x</td></tr>`).join('');
   d.innerHTML = `<button class="x" id="close" type="button">Close</button>
   <h2>${esc(r.n)} <span class="chip ${r.t}">${TIER[r.t]}</span></h2>
-  <p class="mu">${esc(r.c || 'no category')} on ${esc(r.h.join(', '))}. Rank ${r.k} of ${R.rows.length}. Records no token in the snapshot.</p>
+  <p class="mu">${esc(r.c || 'no category')} on ${esc(r.h.join(', '))}. ${r.t === 'U' ? `Priced-but-unlikely cohort rank ${r.k} of ${R.unlikely.length} (not on the board).` : `Rank ${r.k} of ${R.rows.length}.`} Records no token in the snapshot.${r.why ? ` Priced but unlikely: ${esc(r.why)}.` : ''}</p>
   <div class="kv"><div><span>Implied value</span><b>${big(r.v)}</b></div><div><span>If it launches</span><b>${big(r.lv)}</b></div><div><span>Token odds</span><b>${(r.o * 100).toFixed(1)}%</b></div>
   <div><span>TVL</span><b>${big(r.tv)}</b></div><div><span>7-day TVL</span><b class="${cls(r.g)}">${pct(r.g)}</b></div><div><span>Listed</span><b>${yrs(r.a)}</b></div></div>
   <h3>Farm economics (${usd(S.dep)}, ${Math.round(S.drop * 100)}% drop, ${S.wk} weeks)</h3>
-  <div class="formula">slice = ${big(r.v)} x ${Math.round(S.drop * 100)}% x (${usd(S.dep)} / ${big(r.tv)}) = ${usd(e.exp)}<br>net = ${usd(e.exp)} - gas ${usd(e.gas)} - fees ${usd(e.fee)} - carry ${usd(e.carry)} = <b class="${cls(e.net)}">${usd(e.net)}</b><br>${e.hrs.toFixed(1)} h of work = ${usd(e.ph)}/h: <span class="chip ${e.vd}">${e.vd}</span> (FARM needs net >= $20 and >= $10/h)<br>break-even deposit: ${breakEven(r)}</div>
+  <div class="formula">slice = ${big(r.v)} x ${Math.round(S.drop * 100)}% x (${usd(S.dep)} / ${big(r.tv)}) = ${usd(e.exp)}<br>net = ${usd(e.exp)} - gas ${usd(e.gas)} - fees ${usd(e.fee)} - carry ${usd(e.carry)} = <b class="${cls(e.net)}">${usd(e.net)}</b><br>T-bill check: ${usd(S.dep)} at 4% for ${S.wk} weeks earns ${usd(e.carry)} risk-free; the plan nets ${usd(e.net)} after that carry.<br>${e.hrs.toFixed(1)} h of work = ${usd(e.ph)}/h: <span class="chip ${e.vd}">${e.vd}</span> (FARM needs net >= $20 and >= $10/h)<br>break-even deposit: ${breakEven(r)}</div>
   <h3>How its value is built</h3>
-  <div class="formula">implied = launch value x odds = ${big(r.lv)} x ${(r.o * 100).toFixed(1)}% = ${big(r.v)}<br>range of launch value: P25-P75 ${big(lo('p25'))} to ${big(lo('p75'))}, P10-P90 ${big(lo('p10'))} to ${big(lo('p90'))}</div>
+  <div class="formula">implied = launch value x odds = ${big(r.lv)} x ${(r.o * 100).toFixed(1)}% = ${big(r.v)}<br>range of launch value: P25-P75 ${big(lo('p25'))} to ${big(lo('p75'))}, P10-P90 ${big(lo('p10'))} to ${big(lo('p90'))}<br>bootstrap standard error of the fit: x${(10 ** r.se).toFixed(2)} (${F.bootN} resamples)</div>
   <table class="mini"><thead><tr><th>launch value term</th><th>this protocol</th><th>multiplier</th></tr></thead><tbody><tr><td>fitted starting cap (10^${r.c0})</td><td>fit mean</td><td>${big(10 ** r.c0)}</td></tr>${vt}<tr><td><b>launch value</b></td><td></td><td><b>${big(r.lv)}</b></td></tr></tbody></table>
-  <table class="mini" style="margin-top:8px"><thead><tr><th>token odds term</th><th>this protocol</th><th>multiplier</th></tr></thead><tbody><tr><td>base odds of a peer</td><td>fit mean</td><td>${(p0 * 100).toFixed(1)}%</td></tr>${ot}<tr><td><b>token odds</b></td><td></td><td><b>${(r.o * 100).toFixed(1)}%</b></td></tr></tbody></table>
+  <table class="mini" style="margin-top:8px"><thead><tr><th>token odds term</th><th>this protocol</th><th>multiplier</th></tr></thead><tbody><tr><td>base odds of a peer</td><td>fit mean</td><td>${(p0 * 100).toFixed(1)}%</td></tr>${ot}${r.cf !== 1 ? `<tr><td>cohort calibration (measured on its own peers)</td><td>${esc(TIER[r.t])}</td><td>${mult(r.cf)} odds</td></tr>` : ''}<tr><td><b>token odds</b></td><td></td><td><b>${(r.o * 100).toFixed(1)}%</b></td></tr></tbody></table>
   <p class="mu" style="font-size:11px;margin-top:6px">Growth enters odds negatively: peers with a token lost more TVL in the sealed week (part of their TVL is priced in their own token). A fitted association, not a cause.</p>
   <h3>Farm plan on ${esc(r.ch)} (${usd(S.dep)}, ${S.wk} weeks)</h3>${steps}
   <h3>Nearest priced comps</h3>

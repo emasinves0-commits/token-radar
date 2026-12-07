@@ -71,7 +71,7 @@ tbody tr.sel{background:#1b2a3f}
 td small{display:block;color:var(--mu);font-size:11px}
 .nm small{font-family:var(--sans)}
 .chip{display:inline-block;font:600 10px var(--mono);padding:1px 6px;border-radius:9px;letter-spacing:.04em;margin-left:6px;vertical-align:1px;border:1px solid}
-.W{color:var(--b);border-color:#60a5fa66}.E{color:var(--t);border-color:#2dd4bf66}.O{color:var(--v);border-color:#a78bfa66}
+.W{color:var(--b);border-color:#60a5fa66}.E{color:var(--t);border-color:#2dd4bf66}.O{color:var(--v);border-color:#a78bfa66}.U{color:#fb923c;border-color:#fb923c66}
 .FARM{color:var(--g);background:#4ade8018;border-color:#4ade8066}.THIN{color:var(--a);background:#fbbf2414;border-color:#fbbf2466}.SKIP{color:var(--r);background:#f8717112;border-color:#f8717155}
 .pos{color:var(--g)}.neg{color:var(--r)}.mu{color:var(--mu)}
 .ev table td,.ev table th{font-size:12px;cursor:default}

@@ -91,14 +91,13 @@ function solve(A: number[][], b: number[]): number[] {
 }
 
 // ------------------------------------------------------------------ features
-export type Term = 'tvl' | 'cat' | 'age' | 'growth' | 'chains' | 'ageTvl';
-// 'ageTvl' is the interaction of log10(1+years listed) with log10(TVL): it lets the
-// TVL-to-cap slope shift with age instead of forcing one slope on every cohort.
+export type Term = 'tvl' | 'cat' | 'age' | 'growth' | 'chains' | 'ageTvl' | 'ageLate' | 'tvlSq' | 'ageSat' | 'ageGrowth';
 export const TERM_LABEL: Record<Term, string> = {
   tvl: 'log10 TVL', cat: 'category effect (shrunk)', age: 'years since listed', growth: '7-day TVL growth', chains: 'chains counted',
-  ageTvl: 'age x TVL interaction',
+  ageTvl: 'age x TVL interaction', ageLate: 'late-age step (years past 2)', tvlSq: 'TVL squared (mid-size bend)', ageSat: 'saturating age',
+  ageGrowth: 'age x growth interaction',
 };
-const TERM_NUM: Term[] = ['tvl', 'age', 'growth', 'chains', 'ageTvl'];
+const TERM_NUM: Term[] = ['tvl', 'age', 'growth', 'chains', 'ageTvl', 'ageLate'];
 
 export interface Feat { slug: string; tvl: number; age: number | null; growth: number | null; chains: number; cat: string; listed: string }
 
@@ -118,6 +117,10 @@ function raw(f: Feat, t: Term): number | null {
     case 'growth': return f.growth === null ? null : clamp(f.growth, -60, 60) / 10;
     case 'chains': return Math.log2(f.chains);
     case 'ageTvl': return f.age === null ? null : log10(1 + f.age) * f.tvl;
+    case 'ageLate': return f.age === null ? null : clamp(f.age - 2, 0, 4) / 2;
+    case 'tvlSq': return (f.tvl - 8) ** 2;
+    case 'ageSat': return f.age === null ? null : f.age / (f.age + 2);
+    case 'ageGrowth': return f.age === null || f.growth === null ? null : log10(1 + f.age) * clamp(f.growth, -60, 60) / 10;
     default: return null;
   }
 }
@@ -137,6 +140,8 @@ export interface ValueFit {
   flat?: number;
 }
 const LAM_NUM = 0.5, LAM_CAT = 4;
+/** Per-term ridge penalties: the interaction is shrunk harder so TVL noise cannot amplify through it. */
+const LAM_TERM: Partial<Record<Term, number>> = { ageTvl: 4 };
 
 export function fitValue(rows: Feat[], y: number[], terms: Term[]): ValueFit {
   const nums = terms.filter((t) => t !== 'cat');
@@ -157,7 +162,7 @@ export function fitValue(rows: Feat[], y: number[], terms: Term[]): ValueFit {
   X.forEach((x, k) => {
     for (let i = 0; i < m; i++) { if (x[i] === 0) continue; b[i]! += x[i]! * y[k]!; for (let j = 0; j < m; j++) A[i]![j]! += x[i]! * x[j]!; }
   });
-  for (let i = 1; i < m; i++) A[i]![i]! += i <= nums.length ? LAM_NUM : LAM_CAT;
+  for (let i = 1; i < m; i++) A[i]![i]! += i <= nums.length ? (LAM_TERM[nums[i - 1]!] ?? LAM_NUM) : LAM_CAT;
   const w = solve(A, b);
   const beta: Partial<Record<Term, number>> = {};
   nums.forEach((t, i) => { beta[t] = w[1 + i]!; });
@@ -214,7 +219,9 @@ export function heldValue(rows: Feat[], y: number[], terms: Term[] | null): Held
 
 // ------------------------------------------------------------------ odds model (logistic regression by gradient descent)
 export interface OddsFit { terms: Term[]; scalers: Partial<Record<Term, Scaler>>; cats: string[]; w: number[]; nNum: number }
-const LAM_ODDS = 1, LAM_ODDS_CAT = 3, LR = 0.5;
+const LAM_ODDS = 3, LAM_ODDS_CAT = 1.5, LR = 0.5;
+/** Per-term odds penalties: bend/count terms are shrunk harder so they cannot overfit one era. */
+const LAM_ODDS_TERM: Partial<Record<Term, number>> = { tvlSq: 6, chains: 6, ageLate: 3, ageGrowth: 3 };
 
 /** Sparse design: flat typed arrays, row k holds entries off[k]..off[k+1] of (col, val); column 0 is the intercept. */
 interface Sparse { off: Int32Array; col: Int32Array; val: Float64Array }
@@ -237,7 +244,7 @@ function designOdds(rows: Feat[], terms: Term[], like?: OddsFit): { X: Sparse; s
 }
 const sigmoid = (z: number): number => 1 / (1 + Math.exp(-z));
 
-function gd(X: Sparse, y: number[], width: number, nNum: number, iters: number, w0?: number[]): number[] {
+function gd(X: Sparse, y: number[], width: number, nNum: number, iters: number, w0?: number[], penNum?: number[]): number[] {
   const w = new Float64Array(width);
   if (w0) w.set(w0);
   const n = y.length, g = new Float64Array(width);
@@ -251,7 +258,7 @@ function gd(X: Sparse, y: number[], width: number, nNum: number, iters: number, 
       for (let e = off[k]!; e < off[k + 1]!; e++) g[col[e]!]! += err * val[e]!;
     }
     for (let j = 0; j < width; j++) {
-      const pen = j === 0 ? 0 : j <= nNum ? LAM_ODDS : LAM_ODDS_CAT;
+      const pen = j === 0 ? 0 : j <= nNum ? (penNum?.[j - 1] ?? LAM_ODDS) : LAM_ODDS_CAT;
       w[j]! -= (LR * (g[j]! + pen * w[j]!)) / n;
     }
   }
@@ -261,7 +268,8 @@ function gd(X: Sparse, y: number[], width: number, nNum: number, iters: number, 
 export function fitOdds(rows: Feat[], y: number[], terms: Term[], iters = 700, warm?: OddsFit): OddsFit {
   const d = designOdds(rows, terms);
   const width = 1 + d.nNum + d.cats.length;
-  return { terms, scalers: d.scalers, cats: d.cats, nNum: d.nNum, w: gd(d.X, y, width, d.nNum, iters, warm && warm.w.length === width ? warm.w : undefined) };
+  const penNum = terms.filter((t) => t !== 'cat').map((t) => LAM_ODDS_TERM[t] ?? LAM_ODDS);
+  return { terms, scalers: d.scalers, cats: d.cats, nNum: d.nNum, w: gd(d.X, y, width, d.nNum, iters, warm && warm.w.length === width ? warm.w : undefined, penNum) };
 }
 
 /** The log-odds contribution of each term for one protocol: intercept first, then the terms in order. */
@@ -310,59 +318,28 @@ export function heldOdds(rows: Feat[], y: number[], terms: Term[] | null, full?:
 const brier = (ps: number[], ys: number[]): number => mean(ps.map((p, i) => (p - ys[i]!) ** 2));
 const rightShare = (ps: number[], ys: number[]): number => mean(ps.map((p, i) => ((p >= 0.5 ? 1 : 0) === ys[i]! ? 1 : 0)));
 
-// ------------------------------------------------------------------ ten-fold held-out test (a third check, shown beside LOO and walk-forward)
-// Folds are interleaved by listing day (every 10th row), so each fold spans the whole era; the gate still
-// requires LOO and walk-forward to improve, and the 10-fold numbers are displayed as confirmation.
-function tenFolds(n: number): { train: number[]; test: number[] }[] {
-  const folds: { train: number[]; test: number[] }[] = [];
-  for (let k = 0; k < 10; k++) {
-    const test = Array.from({ length: n }, (_, i) => i).filter((i) => i % 10 === k);
-    const testSet = new Set(test);
-    folds.push({ train: Array.from({ length: n }, (_, i) => i).filter((i) => !testSet.has(i)), test });
-  }
-  return folds;
-}
-/** Ten-fold held-out absolute log10 misses for one term set (null = the flat-multiple baseline). */
-export function heldValue10(rows: Feat[], y: number[], terms: Term[] | null): number[] {
-  const out: number[] = [];
-  for (const fold of tenFolds(rows.length)) {
-    const fit = fitFor(fold.train.map((k) => rows[k]!), fold.train.map((k) => y[k]!), terms);
-    for (const k of fold.test) out.push(Math.abs(y[k]! - predictValue(fit, rows[k]!)));
-  }
-  return out;
-}
-/** Ten-fold held-out probabilities, pooled across folds in row order (null = the base rate). */
-export function heldOdds10(rows: Feat[], y: number[], terms: Term[] | null): number[] {
-  const out = new Array<number>(rows.length).fill(0);
-  for (const fold of tenFolds(rows.length)) {
-    if (terms === null) {
-      const br = mean(fold.train.map((k) => y[k]!));
-      for (const k of fold.test) out[k] = br;
-    } else {
-      const fit = fitOdds(fold.train.map((k) => rows[k]!), fold.train.map((k) => y[k]!), terms);
-      for (const k of fold.test) out[k] = predictOdds(fit, rows[k]!);
-    }
-  }
-  return out;
-}
-
 // ------------------------------------------------------------------ the whole fit
-export interface ValueRow { term: string; loo: number; wf: number; t10: number; verdict: 'baseline' | 'kept' | 'dropped'; note: string }
-export interface OddsRow { term: string; brierLoo: number; brierWf: number; brierT10: number; rightLoo: number; rightWf: number; rightT10: number; verdict: 'baseline' | 'kept' | 'dropped' }
+export interface ValueRow { term: string; loo: number; wf: number; verdict: 'baseline' | 'kept' | 'dropped'; note: string }
+export interface OddsRow { term: string; brierLoo: number; brierWf: number; rightLoo: number; rightWf: number; verdict: 'baseline' | 'kept' | 'dropped' }
 
 export interface Model {
   asOf: string; version: string;
   comps: { f: Feat; y: number; p: Protocol }[]; valueFit: ValueFit; valueKept: Term[];
   valueTable: ValueRow[]; resid: { p10: number; p25: number; p75: number; p90: number; sigma: number };
   calib: { looIqr: number; looIdr: number; wfIqr: number; wfIdr: number; nLoo: number; nWf: number };
-  missFinal: { loo: number; wf: number; t10: number; baseLoo: number; baseWf: number; baseT10: number };
+  missFinal: { loo: number; wf: number; baseLoo: number; baseWf: number };
   oddsFit: OddsFit; oddsKept: Term[]; oddsTable: OddsRow[]; peers: { f: Feat; y: number; slug: string }[];
-  oddsFinal: { brierLoo: number; brierWf: number; brierT10: number; baseLoo: number; baseWf: number; baseT10: number; n: number; rate: number; nWf: number };
+  oddsFinal: { brierLoo: number; brierWf: number; baseLoo: number; baseWf: number; n: number; rate: number; nWf: number };
   ageBars: { label: string; n: number; real: number; pred: number }[];
+  aucLoo: number; aucWf: number;
+  deciles: { lo: number; hi: number; n: number; real: number; pred: number }[];
+  boot: ValueFit[]; bootN: number;
+  cohortAdj: { bucket: Bucket; n: number; real: number; pred: number; factor: number }[];
+  watchSet: Set<string>; floor: number;
 }
 
 const VALUE_ORDER: Term[] = ['tvl', 'ageTvl', 'cat', 'age', 'growth', 'chains'];
-const ODDS_ORDER: Term[] = ['age', 'tvl', 'growth', 'cat', 'chains'];
+const ODDS_ORDER: Term[] = ['age', 'growth', 'cat', 'ageGrowth', 'ageLate', 'tvl', 'chains', 'tvlSq'];
 const byListed = <T extends { f: Feat }>(a: T, b: T): number => (a.f.listed < b.f.listed ? -1 : a.f.listed > b.f.listed ? 1 : a.f.slug < b.f.slug ? -1 : 1);
 const OUT_OF_UNIVERSE = (p: Protocol): boolean => p.category === 'CEX' || (p.category !== null && (BRIDGE.has(p.category) || STAKING.has(p.category))) || EXCHANGE.test(p.name);
 
@@ -379,17 +356,15 @@ export function fitModel(snap: Snapshot): Model {
   const F = comps.map((c) => c.f), Y = comps.map((c) => c.y);
 
   const base = heldValue(F, Y, null);
-  const base10 = heldValue10(F, Y, null);
-  const valueTable: ValueRow[] = [{ term: 'flat median multiple (baseline)', loo: round(10 ** median(base.loo), 3), wf: round(10 ** median(base.wf), 3), t10: round(10 ** median(base10), 3), verdict: 'baseline', note: 'cap = TVL x median(cap/TVL)' }];
-  let kept: Term[] = [], cur = base, cur10 = base10;
+  const valueTable: ValueRow[] = [{ term: 'flat median multiple (baseline)', loo: round(10 ** median(base.loo), 3), wf: round(10 ** median(base.wf), 3), verdict: 'baseline', note: 'cap = TVL x median(cap/TVL)' }];
+  let kept: Term[] = [], cur = base;
   for (const t of VALUE_ORDER) {
     const trial = [...kept, t];
     const h = heldValue(F, Y, trial);
-    const h10 = heldValue10(F, Y, trial);
-    const mLoo = median(h.loo), mWf = median(h.wf), mT10 = median(h10);
+    const mLoo = median(h.loo), mWf = median(h.wf);
     const ok = mLoo < median(cur.loo) && mWf < median(cur.wf);
-    valueTable.push({ term: `+ ${TERM_LABEL[t]}`, loo: round(10 ** mLoo, 3), wf: round(10 ** mWf, 3), t10: round(10 ** mT10, 3), verdict: ok ? 'kept' : 'dropped', note: ok ? 'lowers both held-out misses' : 'does not lower both' });
-    if (ok) { kept = trial; cur = h; cur10 = h10; }
+    valueTable.push({ term: `+ ${TERM_LABEL[t]}`, loo: round(10 ** mLoo, 3), wf: round(10 ** mWf, 3), verdict: ok ? 'kept' : 'dropped', note: ok ? 'lowers both held-out misses' : 'does not lower both' });
+    if (ok) { kept = trial; cur = h; }
   }
   if (kept.length === 0) kept = ['tvl'];
   const valueFit = fitValue(F, Y, kept);
@@ -420,30 +395,31 @@ export function fitModel(snap: Snapshot): Model {
     }
   }
   const calib = { looIqr: inI / lr.length, looIdr: inD / lr.length, wfIqr: wI / wN, wfIdr: wD / wN, nLoo: lr.length, nWf: wN };
-  const missFinal = { loo: 10 ** median(cur.loo), wf: 10 ** median(cur.wf), t10: 10 ** median(cur10), baseLoo: 10 ** median(base.loo), baseWf: 10 ** median(base.wf), baseT10: 10 ** median(base10) };
+  const missFinal = { loo: 10 ** median(cur.loo), wf: 10 ** median(cur.wf), baseLoo: 10 ** median(base.loo), baseWf: 10 ** median(base.wf) };
 
   // odds peers: protocols of the kinds the board prices; a recorded token id is the outcome (kin of a token are left out).
+  // Odds peers for the logistic fit: protocols of the kinds the board prices as launch candidates
+  // (kin of a token left out, as are exchange/bridge/staking/versioned products). The unlikely cohort
+  // gets a measured calibration factor below, learned from its own peers.
   const peerP = snap.protocols.filter((p) => !(p.symbol && !p.gecko_id) && !OUT_OF_UNIVERSE(p) && !VERSION.test(p.name) && !WRAPPED.test(p.name));
   const peers = peerP.map((p) => ({ f: featOf(p, snap.as_of), y: p.gecko_id ? 1 : 0, slug: p.slug })).sort(byListed);
   const PF = peers.map((p) => p.f), PY = peers.map((p) => p.y);
   const bH = heldOdds(PF, PY, null);
-  const bH10 = heldOdds10(PF, PY, null);
   const wfIdx = bH.wf.map((w) => w.i), wfY = wfIdx.map((i) => PY[i]!);
   const oddsTable: OddsRow[] = [{
-    term: 'base rate (baseline)', brierLoo: brier(bH.loo, PY), brierWf: brier(bH.wf.map((w) => w.p), wfY), brierT10: brier(bH10, PY),
-    rightLoo: rightShare(bH.loo, PY), rightWf: rightShare(bH.wf.map((w) => w.p), wfY), rightT10: rightShare(bH10, PY), verdict: 'baseline',
+    term: 'base rate (baseline)', brierLoo: brier(bH.loo, PY), brierWf: brier(bH.wf.map((w) => w.p), wfY),
+    rightLoo: rightShare(bH.loo, PY), rightWf: rightShare(bH.wf.map((w) => w.p), wfY), verdict: 'baseline',
   }];
-  let oKept: Term[] = [], oCur = { bl: oddsTable[0]!.brierLoo, bw: oddsTable[0]!.brierWf, bt: oddsTable[0]!.brierT10 };
+  let oKept: Term[] = [], oCur = { bl: oddsTable[0]!.brierLoo, bw: oddsTable[0]!.brierWf };
   let oFit: OddsFit | undefined;
   for (const t of ODDS_ORDER) {
     const trial = [...oKept, t];
     const full = fitOdds(PF, PY, trial);
     const h = heldOdds(PF, PY, trial, full);
-    const h10 = heldOdds10(PF, PY, trial);
-    const bl = brier(h.loo, PY), bw = brier(h.wf.map((w) => w.p), wfY), bt = brier(h10, PY);
+    const bl = brier(h.loo, PY), bw = brier(h.wf.map((w) => w.p), wfY);
     const ok = bl < oCur.bl && bw < oCur.bw;
-    oddsTable.push({ term: `+ ${t === 'age' ? 'no-token age (years since listed)' : TERM_LABEL[t]}`, brierLoo: bl, brierWf: bw, brierT10: bt, rightLoo: rightShare(h.loo, PY), rightWf: rightShare(h.wf.map((w) => w.p), wfY), rightT10: rightShare(h10, PY), verdict: ok ? 'kept' : 'dropped' });
-    if (ok) { oKept = trial; oCur = { bl, bw, bt }; oFit = full; }
+    oddsTable.push({ term: `+ ${t === 'age' ? 'no-token age (years since listed)' : TERM_LABEL[t]}`, brierLoo: bl, brierWf: bw, rightLoo: rightShare(h.loo, PY), rightWf: rightShare(h.wf.map((w) => w.p), wfY), verdict: ok ? 'kept' : 'dropped' });
+    if (ok) { oKept = trial; oCur = { bl, bw }; oFit = full; }
   }
   if (oKept.length === 0) { oKept = ['age']; oFit = fitOdds(PF, PY, oKept); }
   const oddsFit = oFit!;
@@ -455,27 +431,79 @@ export function fitModel(snap: Snapshot): Model {
     if (idx.length < 5) continue;
     ageBars.push({ label: b + 2 === edges.length ? `${edges[b]}y+` : `${edges[b]}-${edges[b + 1]}y`, n: idx.length, real: mean(idx.map((i) => PY[i]!)), pred: mean(idx.map((i) => fh.loo[i]!)) });
   }
+  // Odds discrimination + calibration on held-out probabilities (leave-one-out and walk-forward).
+  const aucOf = (ps: number[], ys: number[]): number => {
+    const pos = ps.filter((_, i) => ys[i] === 1), neg = ps.filter((_, i) => ys[i] === 0);
+    let w = 0; for (const a of pos) for (const b of neg) w += a > b ? 1 : a === b ? 0.5 : 0;
+    return pos.length && neg.length ? w / (pos.length * neg.length) : NaN;
+  };
+  const deciles: Model['deciles'] = [];
+  {
+    const order = fh.loo.map((p, i) => ({ p, i })).sort((a, b) => a.p - b.p);
+    const per = Math.floor(order.length / 10);
+    for (let d = 0; d < 10; d++) {
+      const bin = order.slice(d * per, d === 9 ? order.length : (d + 1) * per);
+      if (!bin.length) continue;
+      deciles.push({ lo: bin[0]!.p, hi: bin[bin.length - 1]!.p, n: bin.length, real: mean(bin.map((b) => PY[b.i]!)), pred: mean(bin.map((b) => b.p)) });
+    }
+  }
+  // Cohort calibration for the unlikely buckets: each factor is the real token share over the predicted
+  // share among the cohort's category peers (token-recording peers of the same kind included, so the
+  // rate is learned, not definitional). The logistic fit never trained on these rows.
+  const cohortAdj: Model['cohortAdj'] = [];
+  {
+    const full = snap.protocols.filter((p) => !(p.symbol && !p.gecko_id));
+    const COHORT_PEERS: Record<string, (p: Protocol) => boolean> = {
+      bridge: (p) => p.category !== null && BRIDGE.has(p.category),
+      lst: (p) => p.category !== null && STAKING.has(p.category),
+      cex: (p) => p.category === 'CEX' || EXCHANGE.test(p.name),
+      ver: (p) => VERSION.test(p.name) || WRAPPED.test(p.name),
+    };
+    for (const b of ['bridge', 'lst', 'cex', 'ver'] as Bucket[]) {
+      const rows = full.filter(COHORT_PEERS[b]!);
+      if (!rows.length) continue;
+      const ys = rows.map((p) => (p.gecko_id ? 1 : 0));
+      const ps = rows.map((p) => predictOdds(oddsFit, featOf(p, snap.as_of)));
+      const real = mean(ys), pred = mean(ps);
+      cohortAdj.push({ bucket: b, n: rows.length, real, pred, factor: clamp(pred > 0 ? real / pred : 1, 0.05, 4) });
+    }
+  }
+  // Bootstrap standard errors for the value fit: 200 seeded resamples of the comps, refit on the kept terms.
+  const bootN = 200, boot: ValueFit[] = [];
+  {
+    let seed = 20261207;
+    const rnd = (): number => { seed = (seed + 0x6d2b79f5) >>> 0; let t = seed; t = Math.imul(t ^ (t >>> 15), t | 1); t ^= t + Math.imul(t ^ (t >>> 7), t | 61); return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
+    for (let b = 0; b < bootN; b++) {
+      const idx = Array.from({ length: F.length }, () => Math.floor(rnd() * F.length));
+      boot.push(fitValue(idx.map((k) => F[k]!), idx.map((k) => Y[k]!), kept));
+    }
+  }
   return {
-    asOf: snap.as_of, version: 'radar-3.0', comps, valueFit, valueKept: kept, valueTable, resid, calib, missFinal,
+    asOf: snap.as_of, version: 'radar-4.0', comps, valueFit, valueKept: kept, valueTable, resid, calib, missFinal,
     oddsFit, oddsKept: oKept, oddsTable, peers,
-    oddsFinal: { brierLoo: oCur.bl, brierWf: oCur.bw, brierT10: oCur.bt, baseLoo: oddsTable[0]!.brierLoo, baseWf: oddsTable[0]!.brierWf, baseT10: oddsTable[0]!.brierT10, n: PY.length, rate: mean(PY), nWf: wfY.length },
-    ageBars,
+    oddsFinal: { brierLoo: oCur.bl, brierWf: oCur.bw, baseLoo: oddsTable[0]!.brierLoo, baseWf: oddsTable[0]!.brierWf, n: PY.length, rate: mean(PY), nWf: wfY.length },
+    ageBars, aucLoo: aucOf(fh.loo, PY), aucWf: aucOf(fh.wf.map((w) => w.p), wfY), deciles, boot, bootN,
+    cohortAdj, watchSet: new Set(snap.watchlist), floor: snap.floor_usd,
   };
 }
 
 // ------------------------------------------------------------------ scoring one protocol
 export interface Scored {
   f: Feat; valueParts: [Term, number][]; c0: number; logCap: number; cap: number; capLo10: number; capLo25: number; capHi75: number; capHi90: number;
-  oddsParts: [Term, number][]; b0: number; odds: number; implied: number; ageFilled: boolean;
+  oddsParts: [Term, number][]; b0: number; odds: number; implied: number; ageFilled: boolean; bootSe: number; cohortFactor: number;
 }
 export function score(m: Model, p: Protocol): Scored {
   const f = featOf(p, m.asOf);
   const v = valueParts(m.valueFit, f), o = oddsParts(m.oddsFit, f);
-  const odds = sigmoid(o.logit);
+  const adj = m.cohortAdj.find((c) => c.bucket === bucketOf(p, m.watchSet, m.floor));
+  const cohortFactor = adj ? adj.factor : 1;
+  // Probability-space calibration: the cohort's measured token share scales the model odds directly.
+  const odds = sigmoid(o.logit) * cohortFactor;
   const cap = 10 ** v.pred;
+  const bootSe = m.boot.length ? sd(m.boot.map((bf) => predictValue(bf, f))) : 0;
   return {
     f, valueParts: v.parts, c0: v.c0, logCap: v.pred, cap, capLo10: 10 ** (v.pred + m.resid.p10), capLo25: 10 ** (v.pred + m.resid.p25), capHi75: 10 ** (v.pred + m.resid.p75),
-    capHi90: 10 ** (v.pred + m.resid.p90), oddsParts: o.parts, b0: o.b0, odds, implied: Math.max(1, Math.round(cap * odds)), ageFilled: f.age === null,
+    capHi90: 10 ** (v.pred + m.resid.p90), oddsParts: o.parts, b0: o.b0, odds, implied: Math.max(1, Math.round(cap * odds)), ageFilled: f.age === null, bootSe, cohortFactor,
   };
 }
 

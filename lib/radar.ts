@@ -23,17 +23,29 @@ export const canonical = (rows: { s: string; k: number; v: number }[]): string =
 
 const r3 = (x: number): number => Math.round(x * 1000) / 1000;
 const r4 = (x: number): number => Math.round(x * 10000) / 10000;
-const TIER: Record<string, string> = { watch: 'W', early: 'E', off: 'O' };
+const TIER: Record<string, string> = { watch: 'W', early: 'E', off: 'O', bridge: 'U', lst: 'U', cex: 'U', ver: 'U' };
+/** Why an unlikely-cohort protocol is priced but expected to stay tokenless (shown on the board, never hidden). */
+const UNLIKELY: Partial<Record<Bucket, string>> = {
+  bridge: 'bridge product: value accrues to the chains it connects, a native token is unlikely',
+  lst: 'liquid staking / restaking: the yield token already trades, a second launch token is unlikely',
+  cex: 'exchange product: any token would be the exchange token, not a new launch',
+  ver: 'versioned or wrapped product: a reissue of an existing protocol, priced for completeness',
+};
 
 export function buildRadar(snap: Snapshot): { board: BoardRow[]; data: unknown; model: Model } {
   const watch = new Set(snap.watchlist);
   const model = fitModel(snap);
   const counts = new Map<Bucket, number>(BUCKETS.map((b) => [b.k, 0]));
   const scored: { p: Protocol; b: Bucket; s: ReturnType<typeof score> }[] = [];
+  const unlikely: { p: Protocol; b: Bucket; s: ReturnType<typeof score> }[] = [];
   for (const p of snap.protocols) {
     const b = bucketOf(p, watch, snap.floor_usd);
     counts.set(b, counts.get(b)! + 1);
+    // The board ranks launch candidates (watch/early/off). The unlikely cohort (bridge/lst/cex/ver) is
+    // priced separately below: exchanges and wrapped products would otherwise top the board on custody
+    // TVL alone, which is exactly the confusion the house screen exists to prevent.
     if (b === 'watch' || b === 'early' || b === 'off') scored.push({ p, b, s: score(model, p) });
+    else if (b === 'bridge' || b === 'lst' || b === 'cex' || b === 'ver') unlikely.push({ p, b, s: score(model, p) });
   }
   scored.sort((a, b) => b.s.implied - a.s.implied || (a.p.slug < b.p.slug ? -1 : 1));
 
@@ -46,17 +58,38 @@ export function buildRadar(snap: Snapshot): { board: BoardRow[]; data: unknown; 
     const rank = i + 1;
     total += s.implied;
     const rg = [s.capLo10, s.capLo25, s.capHi75, s.capHi90].map((x) => Math.max(1, Math.round(x * s.odds)));
+    // The exit step carries the T-bill comparison: what the same deposit earns risk-free over the horizon,
+    // and what the plan nets after that carry. Numbers come from this row's own economics.
+    const stepsText = plan.steps.map((st) => stepText(st, DEFAULTS.deposit, DEFAULTS.weeks));
+    const carryLine = ` T-bill check: $${DEFAULTS.deposit.toLocaleString('en-US')} in 4% T-bills earns $${e.carry.toFixed(2)} over ${DEFAULTS.weeks} weeks; this plan nets $${e.net.toFixed(2)} after that carry (${e.verdict}).`;
+    stepsText[stepsText.length - 1] = `${stepsText[stepsText.length - 1]}${carryLine}`.slice(0, 600);
     board.push({
-      slug: p.slug, name: p.name, rank, implied_value_usd: s.implied, farm_steps: plan.steps.map((st) => stepText(st, DEFAULTS.deposit, DEFAULTS.weeks)),
+      slug: p.slug, name: p.name, rank, implied_value_usd: s.implied, farm_steps: stepsText,
       tier: TIER[b]!, category: p.category, chains: p.chains, tvl_usd: p.tvl_usd, change_7d: p.change_7d, age_years: s.f.age === null ? null : r3(s.f.age),
       token_odds: r4(s.odds), launch_value_usd: Math.round(s.cap), implied_range_p25_p75: [rg[1]!, rg[2]!], verdict: e.verdict, net_usd: Math.round(e.net * 100) / 100, net_per_hour_usd: Math.round(e.perHour * 100) / 100,
     });
     rows.push({
       s: p.slug, n: p.name, k: rank, t: TIER[b], c: p.category, h: p.chains, ch: plan.chain, v: s.implied, tv: p.tvl_usd, g: p.change_7d, a: s.f.age === null ? null : r3(s.f.age),
       o: r4(s.odds), lv: Math.round(s.cap), r: rg, vt: s.valueParts.map(([t, x]) => [t, r3(x)]), ot: s.oddsParts.map(([t, x]) => [t, r3(x)]), c0: r3(s.c0), b0: r3(s.b0),
+      se: r3(s.bootSe), why: UNLIKELY[b] ?? null, cf: r3(s.cohortFactor),
       st: plan.steps.map((st) => [st.a, r4(st.gas), r3(st.cap), r4(st.fee), st.min, st.w]),
       cm: nearestComps(model, p).map((c) => [c.name, c.symbol, c.tvl, c.mcap]),
     });
+  });
+
+  // The unlikely cohort, priced with the same models and its measured cohort calibration, ranked within
+  // itself for the dashboard's priced-but-unlikely view. It never enters board.json.
+  unlikely.sort((a, b) => b.s.implied - a.s.implied || (a.p.slug < b.p.slug ? -1 : 1));
+  const unlikelyRows = unlikely.map(({ p, b, s }, i) => {
+    const plan = planFor(p, s.f.age, DEFAULTS.deposit);
+    const rg = [s.capLo10, s.capLo25, s.capHi75, s.capHi90].map((x) => Math.max(1, Math.round(x * s.odds)));
+    return {
+      s: p.slug, n: p.name, k: i + 1, t: TIER[b], c: p.category, h: p.chains, ch: plan.chain, v: s.implied, tv: p.tvl_usd, g: p.change_7d, a: s.f.age === null ? null : r3(s.f.age),
+      o: r4(s.odds), lv: Math.round(s.cap), r: rg, vt: s.valueParts.map(([t, x]) => [t, r3(x)]), ot: s.oddsParts.map(([t, x]) => [t, r3(x)]), c0: r3(s.c0), b0: r3(s.b0),
+      se: r3(s.bootSe), why: UNLIKELY[b] ?? null, cf: r3(s.cohortFactor),
+      st: plan.steps.map((st) => [st.a, r4(st.gas), r3(st.cap), r4(st.fee), st.min, st.w]),
+      cm: nearestComps(model, p).map((c) => [c.name, c.symbol, c.tvl, c.mcap]),
+    };
   });
 
   const ledger = BUCKETS.map((b) => ({ k: b.k, label: b.label, note: b.note, n: counts.get(b.k)! }));
@@ -69,10 +102,14 @@ export function buildRadar(snap: Snapshot): { board: BoardRow[]; data: unknown; 
     oddsFinal: Object.fromEntries(Object.entries(model.oddsFinal).map(([k, v]) => [k, r4(v)])),
     valueCoef: { c0: r3(model.valueFit.c0), ...Object.fromEntries(Object.entries(model.valueFit.beta).map(([k, v]) => [k, r3(v!)])), nComps: model.comps.length },
     oddsCoef: model.oddsFit.w.slice(0, 1 + model.oddsKept.filter((t) => t !== 'cat').length).map(r3),
+    auc: { loo: r4(model.aucLoo), wf: r4(model.aucWf) },
+    deciles: model.deciles.map((d) => ({ lo: r4(d.lo), hi: r4(d.hi), n: d.n, real: r4(d.real), pred: r4(d.pred) })),
+    bootN: model.bootN,
+    cohortAdj: model.cohortAdj.map((c) => ({ bucket: c.bucket, n: c.n, real: r4(c.real), pred: r4(c.pred), factor: r3(c.factor) })),
   };
   const data = {
     meta: { asOf: snap.as_of, source: snap.source, version: model.version, floor: snap.floor_usd, protocols: snap.protocols.length, defaults: DEFAULTS },
-    rows, ledger, watch: snap.watchlist, fit: fitInfo,
+    rows, unlikely: unlikelyRows, ledger, watch: snap.watchlist, fit: fitInfo,
     charts: {
       comps: model.comps.map((c) => [r3(c.f.tvl), r3(c.y)]), board: rows.map((r) => [r3(Math.log10(r.tv as number)), r3(Math.log10(r.v as number))]),
       line: grid.map((x) => [x, r3(synth(x))]), band: [r3(model.resid.p10), r3(model.resid.p90)], ageBars: model.ageBars.map((a) => ({ ...a, real: r4(a.real), pred: r4(a.pred) })),
