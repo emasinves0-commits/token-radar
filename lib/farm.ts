@@ -108,7 +108,7 @@ export function stepText(s: Step, deposit: number, weeks: number): string {
   return `${s.a} ${cost} Time: ${s.min} min${s.w ? ` a week for ${weeks} weeks` : ''}.`;
 }
 
-export interface Econ { expected: number; gas: number; fees: number; carry: number; net: number; hours: number; perHour: number; verdict: 'FARM' | 'THIN' | 'SKIP' }
+export interface Econ { expected: number; gas: number; fees: number; carry: number; net: number; hours: number; perHour: number; verdict: 'FARM' | 'THIN' | 'SKIP'; netHalf: number; verdictHalf: 'FARM' | 'THIN' | 'SKIP' }
 export const CARRY_APR = 0.04;
 /** The economics of a plan: slice = implied x drop share x deposit / TVL. The page runs this same arithmetic live. */
 export function econ(steps: Step[], implied: number, tvl: number, deposit: number, dropShare: number, weeks: number): Econ {
@@ -122,5 +122,8 @@ export function econ(steps: Step[], implied: number, tvl: number, deposit: numbe
   const net = expected - gas - fees - carry;
   const hours = mins / 60;
   const perHour = net / hours;
-  return { expected, gas, fees, carry, net, hours, perHour, verdict: net >= 20 && perHour >= 10 ? 'FARM' : net >= 0 ? 'THIN' : 'SKIP' };
+  const verdictOf = (n: number, ph: number): 'FARM' | 'THIN' | 'SKIP' => (n >= 20 && ph >= 10 ? 'FARM' : n >= 0 ? 'THIN' : 'SKIP');
+  // Sensitivity: the same plan if the token launches at half the implied value (drop share unchanged).
+  const netHalf = expected / 2 - gas - fees - carry;
+  return { expected, gas, fees, carry, net, hours, perHour, verdict: verdictOf(net, perHour), netHalf, verdictHalf: verdictOf(netHalf, netHalf / hours) };
 }
