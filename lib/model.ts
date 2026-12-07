@@ -334,6 +334,7 @@ export interface Model {
   aucLoo: number; aucWf: number;
   deciles: { lo: number; hi: number; n: number; real: number; pred: number }[];
   boot: ValueFit[]; bootN: number;
+  bootOdds: OddsFit[];
   platt: { a: number; b: number };
   cohortAdj: { bucket: Bucket; n: number; real: number; pred: number; factor: number }[];
   watchSet: Set<string>; floor: number;
@@ -496,6 +497,17 @@ export function fitModel(snap: Snapshot): Model {
   }
   // Bootstrap standard errors for the value fit: 200 seeded resamples of the comps, refit on the kept terms.
   const bootN = 200, boot: ValueFit[] = [];
+  // Bootstrap standard errors for the odds fit: 200 seeded resamples of the peers, refit on the kept
+  // terms (warm-started from the full fit), each carried through the same Platt map.
+  const bootOdds: OddsFit[] = [];
+  {
+    let seed = 20261208;
+    const rnd = (): number => { seed = (seed + 0x6d2b79f5) >>> 0; let t = seed; t = Math.imul(t ^ (t >>> 15), t | 1); t ^= t + Math.imul(t ^ (t >>> 7), t | 61); return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
+    for (let b = 0; b < bootN; b++) {
+      const idx = Array.from({ length: PF.length }, () => Math.floor(rnd() * PF.length));
+      bootOdds.push(fitOdds(idx.map((k) => PF[k]!), idx.map((k) => PY[k]!), oKept, 250, oddsFit));
+    }
+  }
   {
     let seed = 20261207;
     const rnd = (): number => { seed = (seed + 0x6d2b79f5) >>> 0; let t = seed; t = Math.imul(t ^ (t >>> 15), t | 1); t ^= t + Math.imul(t ^ (t >>> 7), t | 61); return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
@@ -505,18 +517,18 @@ export function fitModel(snap: Snapshot): Model {
     }
   }
   return {
-    asOf: snap.as_of, version: 'radar-4.1', comps, valueFit, valueKept: kept, valueTable, resid, calib, missFinal,
+    asOf: snap.as_of, version: 'radar-4.2', comps, valueFit, valueKept: kept, valueTable, resid, calib, missFinal,
     oddsFit, oddsKept: oKept, oddsTable, peers,
     oddsFinal: { brierLoo: calBrierLoo, brierWf: calBrierWf, baseLoo: oddsTable[0]!.brierLoo, baseWf: oddsTable[0]!.brierWf, n: PY.length, rate: mean(PY), nWf: wfY.length, rawLoo: oCur.bl, rawWf: oCur.bw, plattA: platt.a, plattB: platt.b },
     ageBars, aucLoo: aucOf(fh.loo, PY), aucWf: aucOf(fh.wf.map((w) => w.p), wfY), deciles, boot, bootN,
-    cohortAdj, watchSet: new Set(snap.watchlist), floor: snap.floor_usd, platt,
+    cohortAdj, watchSet: new Set(snap.watchlist), floor: snap.floor_usd, platt, bootOdds,
   };
 }
 
 // ------------------------------------------------------------------ scoring one protocol
 export interface Scored {
   f: Feat; valueParts: [Term, number][]; c0: number; logCap: number; cap: number; capLo10: number; capLo25: number; capHi75: number; capHi90: number;
-  oddsParts: [Term, number][]; b0: number; odds: number; implied: number; ageFilled: boolean; bootSe: number; cohortFactor: number;
+  oddsParts: [Term, number][]; b0: number; odds: number; implied: number; ageFilled: boolean; bootSe: number; cohortFactor: number; oddsSe: number; impliedLo: number; impliedHi: number;
 }
 export function score(m: Model, p: Protocol): Scored {
   const f = featOf(p, m.asOf);
@@ -529,9 +541,14 @@ export function score(m: Model, p: Protocol): Scored {
   const odds = sigmoid(m.platt.a * Math.log(q0 / (1 - q0)) + m.platt.b) * cohortFactor;
   const cap = 10 ** v.pred;
   const bootSe = m.boot.length ? sd(m.boot.map((bf) => predictValue(bf, f))) : 0;
+  // Odds uncertainty: sd of the calibrated odds across the peer-bootstrap refits.
+  const cal = (fit: OddsFit): number => { const q = clamp(sigmoid(oddsParts(fit, f).logit), 0.001, 0.999); return sigmoid(m.platt.a * Math.log(q / (1 - q)) + m.platt.b); };
+  const oddsSe = m.bootOdds.length ? sd(m.bootOdds.map(cal)) : 0;
+  const impliedLo = Math.max(1, Math.round(10 ** (v.pred + m.resid.p25) * Math.max(odds - oddsSe, 0.001)));
+  const impliedHi = Math.max(1, Math.round(10 ** (v.pred + m.resid.p75) * Math.min(odds + oddsSe, 0.999)));
   return {
     f, valueParts: v.parts, c0: v.c0, logCap: v.pred, cap, capLo10: 10 ** (v.pred + m.resid.p10), capLo25: 10 ** (v.pred + m.resid.p25), capHi75: 10 ** (v.pred + m.resid.p75),
-    capHi90: 10 ** (v.pred + m.resid.p90), oddsParts: o.parts, b0: o.b0, odds, implied: Math.max(1, Math.round(cap * odds)), ageFilled: f.age === null, bootSe, cohortFactor,
+    capHi90: 10 ** (v.pred + m.resid.p90), oddsParts: o.parts, b0: o.b0, odds, implied: Math.max(1, Math.round(cap * odds)), ageFilled: f.age === null, bootSe, cohortFactor, oddsSe, impliedLo, impliedHi,
   };
 }
 
