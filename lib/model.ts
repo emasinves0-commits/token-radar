@@ -139,9 +139,9 @@ export interface ValueFit {
   terms: Term[]; c0: number; scalers: Partial<Record<Term, Scaler>>; beta: Partial<Record<Term, number>>; cat: Map<string, number>;
   flat?: number;
 }
-const LAM_NUM = 0.5, LAM_CAT = 4;
+const LAM_NUM = 1, LAM_CAT = 4;
 /** Per-term ridge penalties: the interaction is shrunk harder so TVL noise cannot amplify through it. */
-const LAM_TERM: Partial<Record<Term, number>> = { ageTvl: 4 };
+const LAM_TERM: Partial<Record<Term, number>> = { ageTvl: 8 };
 
 export function fitValue(rows: Feat[], y: number[], terms: Term[]): ValueFit {
   const nums = terms.filter((t) => t !== 'cat');
@@ -329,11 +329,12 @@ export interface Model {
   calib: { looIqr: number; looIdr: number; wfIqr: number; wfIdr: number; nLoo: number; nWf: number };
   missFinal: { loo: number; wf: number; baseLoo: number; baseWf: number };
   oddsFit: OddsFit; oddsKept: Term[]; oddsTable: OddsRow[]; peers: { f: Feat; y: number; slug: string }[];
-  oddsFinal: { brierLoo: number; brierWf: number; baseLoo: number; baseWf: number; n: number; rate: number; nWf: number };
+  oddsFinal: { brierLoo: number; brierWf: number; baseLoo: number; baseWf: number; n: number; rate: number; nWf: number; rawLoo: number; rawWf: number; plattA: number; plattB: number };
   ageBars: { label: string; n: number; real: number; pred: number }[];
   aucLoo: number; aucWf: number;
   deciles: { lo: number; hi: number; n: number; real: number; pred: number }[];
   boot: ValueFit[]; bootN: number;
+  platt: { a: number; b: number };
   cohortAdj: { bucket: Bucket; n: number; real: number; pred: number; factor: number }[];
   watchSet: Set<string>; floor: number;
 }
@@ -424,12 +425,37 @@ export function fitModel(snap: Snapshot): Model {
   if (oKept.length === 0) { oKept = ['age']; oFit = fitOdds(PF, PY, oKept); }
   const oddsFit = oFit!;
   const fh = heldOdds(PF, PY, oKept, oddsFit);
+  // Platt recalibration of the odds: a two-parameter logistic map fitted on the leave-one-out
+  // probabilities (never on the row it scores). The walk-forward figure refits the map inside
+  // each fold on that fold's own leave-one-out probabilities, so both numbers stay held-out.
+  const logitOf = (p: number): number => { const q = clamp(p, 0.001, 0.999); return Math.log(q / (1 - q)); };
+  const plattFit = (pairs: { p: number; y: number }[]): { a: number; b: number } => {
+    let a = 1, b = 0;
+    for (let it = 0; it < 300; it++) {
+      let ga = 0, gb = 0;
+      for (const { p, y } of pairs) { const z = logitOf(p); const e = sigmoid(a * z + b) - y; ga += e * z; gb += e; }
+      a -= (0.5 * ga) / pairs.length; b -= (0.5 * gb) / pairs.length;
+    }
+    return { a, b };
+  };
+  const platt = plattFit(fh.loo.map((p, i) => ({ p, y: PY[i]! })));
+  const plattApply = (p: number): number => sigmoid(platt.a * logitOf(p) + platt.b);
+  const calLoo = fh.loo.map(plattApply);
+  const calWf: { i: number; p: number }[] = [];
+  for (const fold of walkFolds(PF.length)) {
+    const trF = fold.train.map((k) => PF[k]!), trY = fold.train.map((k) => PY[k]!);
+    const inner = heldOdds(trF, trY, oKept);
+    const pl = plattFit(inner.loo.map((p, j) => ({ p, y: trY[j]! })));
+    const fit = fitOdds(trF, trY, oKept);
+    for (const k of fold.test) calWf.push({ i: k, p: sigmoid(pl.a * logitOf(predictOdds(fit, PF[k]!)) + pl.b) });
+  }
+  const calBrierLoo = brier(calLoo, PY), calBrierWf = brier(calWf.map((w) => w.p), calWf.map((w) => PY[w.i]!));
   const ageBars: Model['ageBars'] = [];
   const edges = [0, 1, 2, 3, 4, 6, 99];
   for (let b = 0; b + 1 < edges.length; b++) {
     const idx = peers.map((_, i) => i).filter((i) => PF[i]!.age !== null && PF[i]!.age! >= edges[b]! && PF[i]!.age! < edges[b + 1]!);
     if (idx.length < 5) continue;
-    ageBars.push({ label: b + 2 === edges.length ? `${edges[b]}y+` : `${edges[b]}-${edges[b + 1]}y`, n: idx.length, real: mean(idx.map((i) => PY[i]!)), pred: mean(idx.map((i) => fh.loo[i]!)) });
+    ageBars.push({ label: b + 2 === edges.length ? `${edges[b]}y+` : `${edges[b]}-${edges[b + 1]}y`, n: idx.length, real: mean(idx.map((i) => PY[i]!)), pred: mean(idx.map((i) => calLoo[i]!)) });
   }
   // Odds discrimination + calibration on held-out probabilities (leave-one-out and walk-forward).
   const aucOf = (ps: number[], ys: number[]): number => {
@@ -439,7 +465,7 @@ export function fitModel(snap: Snapshot): Model {
   };
   const deciles: Model['deciles'] = [];
   {
-    const order = fh.loo.map((p, i) => ({ p, i })).sort((a, b) => a.p - b.p);
+    const order = calLoo.map((p, i) => ({ p, i })).sort((a, b) => a.p - b.p);
     const per = Math.floor(order.length / 10);
     for (let d = 0; d < 10; d++) {
       const bin = order.slice(d * per, d === 9 ? order.length : (d + 1) * per);
@@ -463,7 +489,7 @@ export function fitModel(snap: Snapshot): Model {
       const rows = full.filter(COHORT_PEERS[b]!);
       if (!rows.length) continue;
       const ys = rows.map((p) => (p.gecko_id ? 1 : 0));
-      const ps = rows.map((p) => predictOdds(oddsFit, featOf(p, snap.as_of)));
+      const ps = rows.map((p) => plattApply(predictOdds(oddsFit, featOf(p, snap.as_of))));
       const real = mean(ys), pred = mean(ps);
       cohortAdj.push({ bucket: b, n: rows.length, real, pred, factor: clamp(pred > 0 ? real / pred : 1, 0.05, 4) });
     }
@@ -479,11 +505,11 @@ export function fitModel(snap: Snapshot): Model {
     }
   }
   return {
-    asOf: snap.as_of, version: 'radar-4.0', comps, valueFit, valueKept: kept, valueTable, resid, calib, missFinal,
+    asOf: snap.as_of, version: 'radar-4.1', comps, valueFit, valueKept: kept, valueTable, resid, calib, missFinal,
     oddsFit, oddsKept: oKept, oddsTable, peers,
-    oddsFinal: { brierLoo: oCur.bl, brierWf: oCur.bw, baseLoo: oddsTable[0]!.brierLoo, baseWf: oddsTable[0]!.brierWf, n: PY.length, rate: mean(PY), nWf: wfY.length },
+    oddsFinal: { brierLoo: calBrierLoo, brierWf: calBrierWf, baseLoo: oddsTable[0]!.brierLoo, baseWf: oddsTable[0]!.brierWf, n: PY.length, rate: mean(PY), nWf: wfY.length, rawLoo: oCur.bl, rawWf: oCur.bw, plattA: platt.a, plattB: platt.b },
     ageBars, aucLoo: aucOf(fh.loo, PY), aucWf: aucOf(fh.wf.map((w) => w.p), wfY), deciles, boot, bootN,
-    cohortAdj, watchSet: new Set(snap.watchlist), floor: snap.floor_usd,
+    cohortAdj, watchSet: new Set(snap.watchlist), floor: snap.floor_usd, platt,
   };
 }
 
@@ -497,8 +523,10 @@ export function score(m: Model, p: Protocol): Scored {
   const v = valueParts(m.valueFit, f), o = oddsParts(m.oddsFit, f);
   const adj = m.cohortAdj.find((c) => c.bucket === bucketOf(p, m.watchSet, m.floor));
   const cohortFactor = adj ? adj.factor : 1;
-  // Probability-space calibration: the cohort's measured token share scales the model odds directly.
-  const odds = sigmoid(o.logit) * cohortFactor;
+  // Platt recalibration first (fitted on held-out probabilities), then the cohort's measured
+  // token share scales the calibrated odds in probability space.
+  const q0 = clamp(sigmoid(o.logit), 0.001, 0.999);
+  const odds = sigmoid(m.platt.a * Math.log(q0 / (1 - q0)) + m.platt.b) * cohortFactor;
   const cap = 10 ** v.pred;
   const bootSe = m.boot.length ? sd(m.boot.map((bf) => predictValue(bf, f))) : 0;
   return {
