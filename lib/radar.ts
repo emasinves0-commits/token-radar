@@ -61,7 +61,7 @@ export function buildRadar(snap: Snapshot): { board: BoardRow[]; data: unknown; 
     // The exit step carries the T-bill comparison: what the same deposit earns risk-free over the horizon,
     // and what the plan nets after that carry. Numbers come from this row's own economics.
     const stepsText = plan.steps.map((st) => stepText(st, DEFAULTS.deposit, DEFAULTS.weeks));
-    const carryLine = ` T-bill check: $${DEFAULTS.deposit.toLocaleString('en-US')} in 4% T-bills earns $${e.carry.toFixed(2)} over ${DEFAULTS.weeks} weeks; this plan nets $${e.net.toFixed(2)} after that carry (${e.verdict}). Sensitivity: at half the implied token value it nets $${e.netHalf.toFixed(2)} (${e.verdictHalf}).`;
+    const carryLine = ` T-bill check: $${DEFAULTS.deposit.toLocaleString('en-US')} in 4% T-bills earns $${e.carry.toFixed(2)} over ${DEFAULTS.weeks} weeks; this plan nets $${e.net.toFixed(2)} after that carry (${e.verdict}). Sensitivity: at half the implied token value it nets $${e.netHalf.toFixed(2)} (${e.verdictHalf}); at half value and half the drop share $${e.netQuarter.toFixed(2)} (${e.verdictQuarter}).`;
     stepsText[stepsText.length - 1] = `${stepsText[stepsText.length - 1]}${carryLine}`.slice(0, 600);
     board.push({
       slug: p.slug, name: p.name, rank, implied_value_usd: s.implied, farm_steps: stepsText,
@@ -71,7 +71,7 @@ export function buildRadar(snap: Snapshot): { board: BoardRow[]; data: unknown; 
     rows.push({
       s: p.slug, n: p.name, k: rank, t: TIER[b], c: p.category, h: p.chains, ch: plan.chain, v: s.implied, tv: p.tvl_usd, g: p.change_7d, a: s.f.age === null ? null : r3(s.f.age),
       o: r4(s.odds), lv: Math.round(s.cap), r: rg, vt: s.valueParts.map(([t, x]) => [t, r3(x)]), ot: s.oddsParts.map(([t, x]) => [t, r3(x)]), c0: r3(s.c0), b0: r3(s.b0),
-      se: r3(s.bootSe), why: UNLIKELY[b] ?? null, cf: r3(s.cohortFactor),
+      se: r3(s.bootSe), ose: r4(s.oddsSe), ilo: s.impliedLo, ihi: s.impliedHi, why: UNLIKELY[b] ?? null, cf: r3(s.cohortFactor),
       st: plan.steps.map((st) => [st.a, r4(st.gas), r3(st.cap), r4(st.fee), st.min, st.w]),
       cm: nearestComps(model, p).map((c) => [c.name, c.symbol, c.tvl, c.mcap]),
     });
@@ -86,7 +86,7 @@ export function buildRadar(snap: Snapshot): { board: BoardRow[]; data: unknown; 
     return {
       s: p.slug, n: p.name, k: i + 1, t: TIER[b], c: p.category, h: p.chains, ch: plan.chain, v: s.implied, tv: p.tvl_usd, g: p.change_7d, a: s.f.age === null ? null : r3(s.f.age),
       o: r4(s.odds), lv: Math.round(s.cap), r: rg, vt: s.valueParts.map(([t, x]) => [t, r3(x)]), ot: s.oddsParts.map(([t, x]) => [t, r3(x)]), c0: r3(s.c0), b0: r3(s.b0),
-      se: r3(s.bootSe), why: UNLIKELY[b] ?? null, cf: r3(s.cohortFactor),
+      se: r3(s.bootSe), ose: r4(s.oddsSe), ilo: s.impliedLo, ihi: s.impliedHi, why: UNLIKELY[b] ?? null, cf: r3(s.cohortFactor),
       st: plan.steps.map((st) => [st.a, r4(st.gas), r3(st.cap), r4(st.fee), st.min, st.w]),
       cm: nearestComps(model, p).map((c) => [c.name, c.symbol, c.tvl, c.mcap]),
     };
