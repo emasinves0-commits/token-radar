@@ -91,11 +91,11 @@ function solve(A: number[][], b: number[]): number[] {
 }
 
 // ------------------------------------------------------------------ features
-export type Term = 'tvl' | 'cat' | 'age' | 'growth' | 'chains' | 'ageTvl' | 'ageLate' | 'tvlSq' | 'ageSat' | 'ageGrowth';
+export type Term = 'tvl' | 'cat' | 'age' | 'growth' | 'chains' | 'ageTvl' | 'ageLate' | 'tvlSq' | 'ageSat' | 'ageGrowth' | 'growthTvl' | 'absGrowth';
 export const TERM_LABEL: Record<Term, string> = {
   tvl: 'log10 TVL', cat: 'category effect (shrunk)', age: 'years since listed', growth: '7-day TVL growth', chains: 'chains counted',
   ageTvl: 'age x TVL interaction', ageLate: 'late-age step (years past 2)', tvlSq: 'TVL squared (mid-size bend)', ageSat: 'saturating age',
-  ageGrowth: 'age x growth interaction',
+  ageGrowth: 'age x growth interaction', growthTvl: 'growth x TVL interaction', absGrowth: 'growth volatility (|7-day change|)',
 };
 const TERM_NUM: Term[] = ['tvl', 'age', 'growth', 'chains', 'ageTvl', 'ageLate'];
 
@@ -121,6 +121,8 @@ function raw(f: Feat, t: Term): number | null {
     case 'tvlSq': return (f.tvl - 8) ** 2;
     case 'ageSat': return f.age === null ? null : f.age / (f.age + 2);
     case 'ageGrowth': return f.age === null || f.growth === null ? null : log10(1 + f.age) * clamp(f.growth, -60, 60) / 10;
+    case 'growthTvl': return f.growth === null ? null : clamp(f.growth, -60, 60) / 10 * (f.tvl - 8);
+    case 'absGrowth': return f.growth === null ? null : Math.abs(clamp(f.growth, -60, 60)) / 10;
     default: return null;
   }
 }
@@ -141,9 +143,9 @@ export interface ValueFit {
 }
 const LAM_NUM = 1, LAM_CAT = 4;
 /** Per-term ridge penalties: the interaction is shrunk harder so TVL noise cannot amplify through it. */
-const LAM_TERM: Partial<Record<Term, number>> = { ageTvl: 8 };
+const LAM_TERM: Partial<Record<Term, number>> = { ageTvl: 8, chains: 64, tvlSq: 32, growthTvl: 32 };
 
-export function fitValue(rows: Feat[], y: number[], terms: Term[]): ValueFit {
+export function fitValue(rows: Feat[], y: number[], terms: Term[], weights?: number[]): ValueFit {
   const nums = terms.filter((t) => t !== 'cat');
   const useCat = terms.includes('cat');
   const cats = useCat ? [...new Set(rows.map((r) => r.cat))].sort() : [];
@@ -160,7 +162,8 @@ export function fitValue(rows: Feat[], y: number[], terms: Term[]): ValueFit {
   const A = Array.from({ length: m }, () => new Array<number>(m).fill(0));
   const b = new Array<number>(m).fill(0);
   X.forEach((x, k) => {
-    for (let i = 0; i < m; i++) { if (x[i] === 0) continue; b[i]! += x[i]! * y[k]!; for (let j = 0; j < m; j++) A[i]![j]! += x[i]! * x[j]!; }
+    const wk = weights ? weights[k]! : 1;
+    for (let i = 0; i < m; i++) { if (x[i] === 0) continue; b[i]! += wk * x[i]! * y[k]!; for (let j = 0; j < m; j++) A[i]![j]! += wk * x[i]! * x[j]!; }
   });
   for (let i = 1; i < m; i++) A[i]![i]! += i <= nums.length ? (LAM_TERM[nums[i - 1]!] ?? LAM_NUM) : LAM_CAT;
   const w = solve(A, b);
@@ -184,6 +187,35 @@ export function valueParts(fit: ValueFit, f: Feat): { c0: number; parts: [Term, 
   return { c0: fit.c0, parts, pred };
 }
 const predictValue = (fit: ValueFit, f: Feat): number => valueParts(fit, f).pred;
+
+/** Huber-IRLS refit of the ridge value model: downweights the wildest comps so one outlier cannot bend the slope. */
+export function fitValueHuber(rows: Feat[], y: number[], terms: Term[]): ValueFit {
+  let fit = fitValue(rows, y, terms);
+  for (let it = 0; it < 6; it++) {
+    const resid = rows.map((r, i) => y[i]! - predictValue(fit, r));
+    const s = 1.4826 * median(resid.map(Math.abs)) || 0.1;
+    const weights = resid.map((r) => Math.min(1, (1.345 * s) / Math.max(Math.abs(r), 1e-9)));
+    fit = fitValue(rows, y, terms, weights);
+  }
+  return fit;
+}
+/** Ensemble value prediction: the mean of the ridge and Huber fits (log10 space). */
+export const predictValueEns = (ridge: ValueFit, huber: ValueFit, f: Feat): number => (predictValue(ridge, f) + predictValue(huber, f)) / 2;
+/** Held-out misses for the ridge+Huber ensemble. Rows must be sorted by listing day. */
+export function heldValueEns(rows: Feat[], y: number[], terms: Term[]): Held {
+  const looSigned: number[] = [], wfSigned: number[] = [];
+  for (let i = 0; i < rows.length; i++) {
+    const tr = rows.map((_, k) => k).filter((k) => k !== i);
+    const trF = tr.map((k) => rows[k]!), trY = tr.map((k) => y[k]!);
+    looSigned.push(y[i]! - predictValueEns(fitValue(trF, trY, terms), fitValueHuber(trF, trY, terms), rows[i]!));
+  }
+  for (const fold of walkFolds(rows.length)) {
+    const trF = fold.train.map((k) => rows[k]!), trY = fold.train.map((k) => y[k]!);
+    const r = fitValue(trF, trY, terms), h = fitValueHuber(trF, trY, terms);
+    for (const k of fold.test) wfSigned.push(y[k]! - predictValueEns(r, h, rows[k]!));
+  }
+  return { loo: looSigned.map(Math.abs), wf: wfSigned.map(Math.abs), looSigned, wfSigned };
+}
 
 function fitFlat(rows: Feat[], y: number[]): ValueFit {
   return { terms: [], c0: 0, scalers: {}, beta: {}, cat: new Map(), flat: median(rows.map((r, i) => y[i]! - r.tvl)) };
@@ -221,7 +253,7 @@ export function heldValue(rows: Feat[], y: number[], terms: Term[] | null): Held
 export interface OddsFit { terms: Term[]; scalers: Partial<Record<Term, Scaler>>; cats: string[]; w: number[]; nNum: number }
 const LAM_ODDS = 3, LAM_ODDS_CAT = 1.5, LR = 0.5;
 /** Per-term odds penalties: bend/count terms are shrunk harder so they cannot overfit one era. */
-const LAM_ODDS_TERM: Partial<Record<Term, number>> = { tvlSq: 6, chains: 6, ageLate: 3, ageGrowth: 3 };
+const LAM_ODDS_TERM: Partial<Record<Term, number>> = { tvlSq: 48, chains: 48, ageLate: 3, ageGrowth: 3, ageTvl: 6, absGrowth: 6 };
 
 /** Sparse design: flat typed arrays, row k holds entries off[k]..off[k+1] of (col, val); column 0 is the intercept. */
 interface Sparse { off: Int32Array; col: Int32Array; val: Float64Array }
@@ -340,8 +372,8 @@ export interface Model {
   watchSet: Set<string>; floor: number;
 }
 
-const VALUE_ORDER: Term[] = ['tvl', 'ageTvl', 'cat', 'age', 'growth', 'chains'];
-const ODDS_ORDER: Term[] = ['age', 'growth', 'cat', 'ageGrowth', 'ageLate', 'tvl', 'chains', 'tvlSq'];
+const VALUE_ORDER: Term[] = ['tvl', 'ageTvl', 'cat', 'age', 'growth', 'chains', 'growthTvl'];
+const ODDS_ORDER: Term[] = ['age', 'growth', 'cat', 'ageGrowth', 'ageLate', 'tvl', 'chains', 'tvlSq', 'absGrowth', 'ageTvl'];
 const byListed = <T extends { f: Feat }>(a: T, b: T): number => (a.f.listed < b.f.listed ? -1 : a.f.listed > b.f.listed ? 1 : a.f.slug < b.f.slug ? -1 : 1);
 const OUT_OF_UNIVERSE = (p: Protocol): boolean => p.category === 'CEX' || (p.category !== null && (BRIDGE.has(p.category) || STAKING.has(p.category))) || EXCHANGE.test(p.name);
 
@@ -517,7 +549,7 @@ export function fitModel(snap: Snapshot): Model {
     }
   }
   return {
-    asOf: snap.as_of, version: 'radar-4.2', comps, valueFit, valueKept: kept, valueTable, resid, calib, missFinal,
+    asOf: snap.as_of, version: 'radar-5.0', comps, valueFit, valueKept: kept, valueTable, resid, calib, missFinal,
     oddsFit, oddsKept: oKept, oddsTable, peers,
     oddsFinal: { brierLoo: calBrierLoo, brierWf: calBrierWf, baseLoo: oddsTable[0]!.brierLoo, baseWf: oddsTable[0]!.brierWf, n: PY.length, rate: mean(PY), nWf: wfY.length, rawLoo: oCur.bl, rawWf: oCur.bw, plattA: platt.a, plattB: platt.b },
     ageBars, aucLoo: aucOf(fh.loo, PY), aucWf: aucOf(fh.wf.map((w) => w.p), wfY), deciles, boot, bootN,
@@ -550,6 +582,31 @@ export function score(m: Model, p: Protocol): Scored {
     f, valueParts: v.parts, c0: v.c0, logCap: v.pred, cap, capLo10: 10 ** (v.pred + m.resid.p10), capLo25: 10 ** (v.pred + m.resid.p25), capHi75: 10 ** (v.pred + m.resid.p75),
     capHi90: 10 ** (v.pred + m.resid.p90), oddsParts: o.parts, b0: o.b0, odds, implied: Math.max(1, Math.round(cap * odds)), ageFilled: f.age === null, bootSe, cohortFactor, oddsSe, impliedLo, impliedHi,
   };
+}
+
+/**
+ * Bootstrap rank ranges: pair the seeded value and odds bootstrap refits, rescore the whole board under
+ * each pair, and record where each protocol lands. The range is the P10-P90 of its bootstrap ranks, so a
+ * rank the data cannot tell apart from its neighbours says so instead of pretending to be exact.
+ */
+export function bootstrapRanks(m: Model, board: Protocol[]): Map<string, { lo: number; med: number; hi: number }> {
+  const n = Math.min(m.boot.length, m.bootOdds.length);
+  const ranks = new Map<string, number[]>(board.map((p) => [p.slug, []]));
+  const feats = board.map((p) => {
+    const adj = m.cohortAdj.find((c) => c.bucket === bucketOf(p, m.watchSet, m.floor));
+    return { p, f: featOf(p, m.asOf), cf: adj ? adj.factor : 1 };
+  });
+  for (let b = 0; b < n; b++) {
+    const scored = feats.map(({ p, f, cf }) => {
+      const q = clamp(sigmoid(oddsParts(m.bootOdds[b]!, f).logit), 0.001, 0.999);
+      const odds = sigmoid(m.platt.a * Math.log(q / (1 - q)) + m.platt.b) * cf;
+      return { slug: p.slug, v: 10 ** predictValue(m.boot[b]!, f) * odds };
+    }).sort((a, z) => z.v - a.v || (a.slug < z.slug ? -1 : 1));
+    scored.forEach((s, i) => ranks.get(s.slug)!.push(i + 1));
+  }
+  const out = new Map<string, { lo: number; med: number; hi: number }>();
+  for (const [slug, rs] of ranks) out.set(slug, { lo: Math.round(quantile(rs, 0.1)), med: Math.round(quantile(rs, 0.5)), hi: Math.round(quantile(rs, 0.9)) });
+  return out;
 }
 
 /** Nearest priced comps: close in TVL, same category preferred. */

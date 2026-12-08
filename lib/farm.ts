@@ -61,6 +61,16 @@ export function planFor(p: Protocol, ageYears: number | null, deposit = 1000): P
     gas: 0, cap: 0, fee: 0, min: 20, w: 0,
   };
   const wk: Step = { a: '', gas: tx, cap: 0, fee: 0, min: 8, w: 1 };
+  // A small test round trip before the real deposit: proves the contracts accept and return funds.
+  const test: Step = {
+    a: `Test first: deposit about 1% of the plan into ${p.name} on ${chain}, wait for the receipt or position to show, then withdraw it back. Only scale up once the round trip works.`,
+    gas: tx * 2, cap: 0.01, fee: 0.0005, min: 10, w: 0,
+  };
+  // A standing record: snapshots and points tallies reward wallets that can prove continuous activity.
+  const track: Step = {
+    a: `Weekly record: screenshot the position and note the date, balance and any points or snapshot announcement from ${p.name}.`,
+    gas: 0, cap: 0, fee: 0, min: 4, w: 1,
+  };
   const exit: Step = {
     a: `Exit at the horizon: withdraw everything on ${p.name}, check its announcements for a snapshot or points tally, and send the funds home.`,
     gas: tx * 2 + WITHDRAW_FEE, cap: 0, fee: 0.0005, min: 15, w: 0,
@@ -97,7 +107,7 @@ export function planFor(p: Protocol, ageYears: number | null, deposit = 1000): P
     ];
     wk.a = `Weekly: one small use of the product and a look at its points or rewards page.`;
   }
-  const steps = [fund, scout, ...core, wk, exit];
+  const steps = [fund, scout, test, ...core, wk, track, exit];
   return { chain, family: fam, tx, steps };
 }
 

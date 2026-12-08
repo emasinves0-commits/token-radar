@@ -1,6 +1,6 @@
 // Assemble the radar: score every rankable protocol, rank by implied value, write farm plans, the ledger and
 // the data the dashboard reads. Everything here is a function of the snapshot's bytes.
-import { BUCKETS, bucketOf, fitModel, nearestComps, score, TERM_LABEL } from './model.ts';
+import { bootstrapRanks, BUCKETS, bucketOf, fitModel, nearestComps, score, TERM_LABEL } from './model.ts';
 import type { Bucket, Model, Protocol, Snapshot, Term } from './model.ts';
 import { econ, planFor, stepText } from './farm.ts';
 
@@ -10,6 +10,8 @@ export interface BoardRow {
   slug: string; name: string; rank: number; implied_value_usd: number; farm_steps: string[];
   tier: string; category: string | null; chains: string[]; tvl_usd: number; change_7d: number | null; age_years: number | null;
   token_odds: number; launch_value_usd: number; implied_range_p25_p75: [number, number]; verdict: string; net_usd: number; net_per_hour_usd: number;
+  rank_range_p10_p90: [number, number]; rank_median_boot: number; plan_hours: number; risk_flags: string[];
+  sensitivity_ranks: { tvl_down_30pct: number; growth_zero: number; age_plus_1y: number };
 }
 
 /** FNV-1a (32-bit) over the UTF-8 bytes of a string, as 8 hex digits. The page runs the identical function. */
@@ -49,6 +51,36 @@ export function buildRadar(snap: Snapshot): { board: BoardRow[]; data: unknown; 
   }
   scored.sort((a, b) => b.s.implied - a.s.implied || (a.p.slug < b.p.slug ? -1 : 1));
 
+  // Bootstrap rank ranges: where each protocol lands when the comps and peers are resampled and both
+  // models refit (the same seeded refits behind the standard errors). A wide range is the radar saying
+  // the neighbours are not separable; the point rank never hides that.
+  const rankRanges = bootstrapRanks(model, scored.map((x) => x.p));
+  // Sensitivity: the rank each protocol would take if one input moved against it (TVL -30%, growth to
+  // zero, one more year with no token), every other row held at its scored value.
+  const impliedSorted = scored.map((x) => x.s.implied);
+  const rankOf = (v: number, self: number): number => 1 + impliedSorted.filter((x, i) => x > v && i !== self).length;
+  const sensOf = (p: Protocol, self: number): BoardRow['sensitivity_ranks'] => {
+    const minusYear = p.listed_at ? new Date(Date.parse(p.listed_at) - 31_557_600_000).toISOString().slice(0, 10) : null;
+    return {
+      tvl_down_30pct: rankOf(score(model, { ...p, tvl_usd: Math.round(p.tvl_usd * 0.7) }).implied, self),
+      growth_zero: rankOf(score(model, { ...p, change_7d: p.change_7d === null ? null : 0 }).implied, self),
+      age_plus_1y: rankOf(score(model, { ...p, listed_at: minusYear }).implied, self),
+    };
+  };
+  // Risk flags a farmer reads before depositing: drawn straight from the protocol's own record.
+  const flagsOf = (p: Protocol, age: number | null): string[] => {
+    const fl: string[] = [];
+    if (p.change_7d !== null && p.change_7d <= -10) fl.push('TVL falling fast');
+    if (p.change_7d !== null && p.change_7d >= 25) fl.push('TVL spiking (dilution)');
+    if (age !== null && age < 0.75) fl.push('young protocol');
+    if (age !== null && age >= 3) fl.push('3y+ with no token');
+    if (p.tvl_usd < 10_000_000) fl.push('thin TVL');
+    if (p.chains.length <= 1) fl.push('single chain');
+    if (p.change_7d === null) fl.push('growth unreported');
+    if (age === null) fl.push('listing date unreported');
+    return fl;
+  };
+
   const board: BoardRow[] = [];
   const rows: Record<string, unknown>[] = [];
   let total = 0;
@@ -63,15 +95,18 @@ export function buildRadar(snap: Snapshot): { board: BoardRow[]; data: unknown; 
     const stepsText = plan.steps.map((st) => stepText(st, DEFAULTS.deposit, DEFAULTS.weeks));
     const carryLine = ` T-bill check: $${DEFAULTS.deposit.toLocaleString('en-US')} in 4% T-bills earns $${e.carry.toFixed(2)} over ${DEFAULTS.weeks} weeks; this plan nets $${e.net.toFixed(2)} after that carry (${e.verdict}). Sensitivity: at half the implied token value it nets $${e.netHalf.toFixed(2)} (${e.verdictHalf}); at half value and half the drop share $${e.netQuarter.toFixed(2)} (${e.verdictQuarter}).`;
     stepsText[stepsText.length - 1] = `${stepsText[stepsText.length - 1]}${carryLine}`.slice(0, 600);
+    const rr = rankRanges.get(p.slug)!, sn = sensOf(p, i), fl = flagsOf(p, s.f.age);
     board.push({
       slug: p.slug, name: p.name, rank, implied_value_usd: s.implied, farm_steps: stepsText,
       tier: TIER[b]!, category: p.category, chains: p.chains, tvl_usd: p.tvl_usd, change_7d: p.change_7d, age_years: s.f.age === null ? null : r3(s.f.age),
       token_odds: r4(s.odds), launch_value_usd: Math.round(s.cap), implied_range_p25_p75: [rg[1]!, rg[2]!], verdict: e.verdict, net_usd: Math.round(e.net * 100) / 100, net_per_hour_usd: Math.round(e.perHour * 100) / 100,
+      rank_range_p10_p90: [rr.lo, rr.hi], rank_median_boot: rr.med, plan_hours: r3(e.hours), risk_flags: fl, sensitivity_ranks: sn,
     });
     rows.push({
       s: p.slug, n: p.name, k: rank, t: TIER[b], c: p.category, h: p.chains, ch: plan.chain, v: s.implied, tv: p.tvl_usd, g: p.change_7d, a: s.f.age === null ? null : r3(s.f.age),
       o: r4(s.odds), lv: Math.round(s.cap), r: rg, vt: s.valueParts.map(([t, x]) => [t, r3(x)]), ot: s.oddsParts.map(([t, x]) => [t, r3(x)]), c0: r3(s.c0), b0: r3(s.b0),
       se: r3(s.bootSe), ose: r4(s.oddsSe), ilo: s.impliedLo, ihi: s.impliedHi, why: UNLIKELY[b] ?? null, cf: r3(s.cohortFactor),
+      rr: [rr.lo, rr.med, rr.hi], sn: [sn.tvl_down_30pct, sn.growth_zero, sn.age_plus_1y], fl, hr: r3(e.hours),
       st: plan.steps.map((st) => [st.a, r4(st.gas), r3(st.cap), r4(st.fee), st.min, st.w]),
       cm: nearestComps(model, p).map((c) => [c.name, c.symbol, c.tvl, c.mcap]),
     });
@@ -82,11 +117,13 @@ export function buildRadar(snap: Snapshot): { board: BoardRow[]; data: unknown; 
   unlikely.sort((a, b) => b.s.implied - a.s.implied || (a.p.slug < b.p.slug ? -1 : 1));
   const unlikelyRows = unlikely.map(({ p, b, s }, i) => {
     const plan = planFor(p, s.f.age, DEFAULTS.deposit);
+    const e = econ(plan.steps, s.implied, p.tvl_usd, DEFAULTS.deposit, DEFAULTS.drop, DEFAULTS.weeks);
     const rg = [s.capLo10, s.capLo25, s.capHi75, s.capHi90].map((x) => Math.max(1, Math.round(x * s.odds)));
     return {
       s: p.slug, n: p.name, k: i + 1, t: TIER[b], c: p.category, h: p.chains, ch: plan.chain, v: s.implied, tv: p.tvl_usd, g: p.change_7d, a: s.f.age === null ? null : r3(s.f.age),
       o: r4(s.odds), lv: Math.round(s.cap), r: rg, vt: s.valueParts.map(([t, x]) => [t, r3(x)]), ot: s.oddsParts.map(([t, x]) => [t, r3(x)]), c0: r3(s.c0), b0: r3(s.b0),
       se: r3(s.bootSe), ose: r4(s.oddsSe), ilo: s.impliedLo, ihi: s.impliedHi, why: UNLIKELY[b] ?? null, cf: r3(s.cohortFactor),
+      rr: null, sn: null, fl: flagsOf(p, s.f.age), hr: r3(e.hours),
       st: plan.steps.map((st) => [st.a, r4(st.gas), r3(st.cap), r4(st.fee), st.min, st.w]),
       cm: nearestComps(model, p).map((c) => [c.name, c.symbol, c.tvl, c.mcap]),
     };
