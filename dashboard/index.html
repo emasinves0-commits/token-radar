@@ -3,21 +3,24 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Token launch radar</title>
+<title>Lodestar — token launch radar</title>
 <link rel="stylesheet" href="app.css">
 </head>
 <body>
 <header class="top">
   <div>
-    <h1><span class="dot"></span>Token launch radar</h1>
-    <p class="sub">Protocols that record no token yet: what a launch could be worth, how likely it is, and what it costs to farm one.</p>
+    <h1><span class="dot"></span>Lodestar <span class="brandsub">token launch radar</span></h1>
+    <p class="sub">Protocols that record no token yet: what a launch could be worth, how likely it is, and what it costs to farm one. Every number below is recomputed in this page from the snapshot.</p>
   </div>
   <dl id="meta" class="meta"></dl>
 </header>
 <main>
+  <section id="evidence" class="strip" aria-label="Evidence at a glance"></section>
   <section id="kpis" class="kpis" aria-label="Key figures"></section>
+  <div class="two">
   <section class="card slim"><h2>Protocol accounting <small>every protocol in one bucket</small></h2><div id="ledger"></div></section>
   <section class="card slim"><h2>Integrity <small>recomputed in this browser from data.js</small></h2><div id="checks" class="checks"></div></section>
+  </div>
   <section id="board" class="card">
     <h2>Board <small id="count"></small></h2>
     <div class="bar">
@@ -26,6 +29,10 @@
       <input id="q" type="search" placeholder="search name, slug, category" aria-label="Search">
       <select id="cat" aria-label="Category"></select>
       <select id="chain" aria-label="Chain"></select>
+      <label class="sortlab">Sort <select id="sortSel" aria-label="Sort board">
+        <option value="k">rank (implied value)</option><option value="ph">net per hour</option><option value="net">net dollars</option>
+        <option value="o">token odds</option><option value="tv">TVL</option><option value="rrw">rank-range width</option>
+      </select></label>
     </div>
     <div class="sandbox">
       <b>Farm sandbox</b>
@@ -36,6 +43,10 @@
       <span class="hint">slice = implied value x drop share x (deposit / TVL); net = slice - gas - fees - 4% carry</span>
     </div>
     <div class="scroll"><table id="tbl"><thead></thead><tbody></tbody></table></div>
+  </section>
+  <section class="card">
+    <h2>The watchlist 40 <small>the house list, every slug ranked — the floor of this radar, never its ceiling</small></h2>
+    <div id="watchlist"></div>
   </section>
   <section class="card">
     <h2>Out-of-sample evidence <small>every term earns its place on held-out protocols</small></h2>
@@ -52,6 +63,9 @@
     <p><b>Token odds</b> is the chance that a protocol like it ever records a token: a logistic regression fitted by gradient descent on every peer that is not kin of a traded token (bridges, liquid staking and exchange products included, so their odds are learned from peers rather than asserted), on how long it has run with no token, its 7-day TVL growth and its category. Held-out AUC and a decile calibration table sit beside the fit above.</p>
     <p><b>Every pre-token protocol is priced.</b> The board ranks launch candidates (watchlist, early, off-list). A priced-but-unlikely cohort (bridges, liquid staking, exchange and versioned products) is priced with the same models and a measured cohort calibration, and shown in its own view: exchanges and wrapped products would otherwise top the board on custody TVL alone. Each launch value carries a bootstrap standard error from 200 seeded resamples of the comps.</p>
     <p><b>Implied value = launch value x odds.</b> A protocol records no token in DefiLlama's data; that is the entry's own estimate, not a prediction of when or whether one is issued. Farm verdicts net out a 4% T-bill carry, so a FARM verdict means the plan beats leaving the deposit in T-bills. Gas figures per chain are stated assumptions.</p>
+    <p><b>Rank ranges</b> come from resampling the priced comps and the odds peers 200 times and refitting both models each time: the P10-P90 band of where a protocol lands. A wide band means the data cannot separate it from its neighbours, and the board says so instead of pretending the point rank is exact.</p>
+    <p><b>Sensitivity</b> answers "what breaks this rank": each detail view shows the rank a protocol would take if its TVL fell 30%, if its 7-day growth were zero, or if it ran one more year with no token — one input moved at a time, the rest of the board held still.</p>
+    <p><b>Farm plans</b> run eight steps: fund, scout, a 1% test round trip, two position steps, a weekly routine, a weekly record, and the exit. Each step states its gas, capital, fees and minutes; the verdict compares the plan's net against the same deposit in 4% T-bills, and against half-value and quarter-slice downsides.</p>
   </section>
 </main>
 <aside id="detail" class="drawer" hidden></aside>
