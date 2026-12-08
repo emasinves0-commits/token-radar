@@ -12,6 +12,7 @@ export interface BoardRow {
   token_odds: number; launch_value_usd: number; implied_range_p25_p75: [number, number]; verdict: string; net_usd: number; net_per_hour_usd: number;
   rank_range_p10_p90: [number, number]; rank_median_boot: number; plan_hours: number; risk_flags: string[];
   sensitivity_ranks: { tvl_down_30pct: number; growth_zero: number; age_plus_1y: number };
+  rank_under_stress: number; tvl_break_pct: number | null; fragility: 'sturdy' | 'exposed' | 'brittle';
 }
 
 /** FNV-1a (32-bit) over the UTF-8 bytes of a string, as 8 hex digits. The page runs the identical function. */
@@ -67,6 +68,36 @@ export function buildRadar(snap: Snapshot): { board: BoardRow[]; data: unknown; 
       age_plus_1y: rankOf(score(model, { ...p, listed_at: minusYear }).implied, self),
     };
   };
+  // Rank stress test: the measured breaking point behind "what breaks this rank". For each row we find
+  // the smallest TVL drop (bisected) that pushes its rank down 10+ places with the rest of the board held
+  // still, plus the rank under the combined all-against scenario (TVL -30%, growth to zero, one more
+  // tokenless year at once). A rank that breaks on a small drop is brittle: its neighbours are within
+  // noise of it, and the board says so with a number instead of a shrug.
+  const stressRankOf = (p: Protocol, self: number): number => {
+    const minusYear = p.listed_at ? new Date(Date.parse(p.listed_at) - 31_557_600_000).toISOString().slice(0, 10) : null;
+    return rankOf(score(model, { ...p, tvl_usd: Math.round(p.tvl_usd * 0.7), change_7d: p.change_7d === null ? null : 0, listed_at: minusYear }).implied, self);
+  };
+  const breakPctOf = (p: Protocol, self: number): number | null => {
+    const rank = self + 1, target = rank + 10;
+    const rankAt = (mult: number): number => rankOf(score(model, { ...p, tvl_usd: Math.max(1, Math.round(p.tvl_usd * mult)) }).implied, self);
+    let lo = 1, hi: number | null = null;
+    for (let m = 0.98; m >= 0.05; m -= 0.02) {
+      if (rankAt(m) >= target) { hi = m; break; }
+      lo = m;
+    }
+    if (hi === null) return null; // even a 95% TVL collapse does not cost it 10 places
+    for (let i = 0; i < 10; i++) {
+      const mid = (lo + hi) / 2;
+      if (rankAt(mid) >= target) hi = mid; else lo = mid;
+    }
+    return Math.round((1 - hi) * 1000) / 10;
+  };
+  const fragilityOf = (bp: number | null): BoardRow['fragility'] => (bp === null || bp > 50 ? 'sturdy' : bp >= 20 ? 'exposed' : 'brittle');
+  // The token odds at which a plan exactly breaks even (net = 0) at the default deposit, drop share and
+  // horizon: needed = (gas + fees + carry) / (launch value x drop share x deposit / TVL). For the
+  // priced-but-unlikely cohort this turns "unlikely" into a measured gap in odds points.
+  const oddsNeededOf = (e: ReturnType<typeof econ>, cap: number, tvl: number): number =>
+    Math.round(((e.gas + e.fees + e.carry) / Math.max(cap * DEFAULTS.drop * (DEFAULTS.deposit / tvl), 1e-9)) * 10000) / 10000;
   // Risk flags a farmer reads before depositing: drawn straight from the protocol's own record.
   const flagsOf = (p: Protocol, age: number | null): string[] => {
     const fl: string[] = [];
@@ -96,17 +127,20 @@ export function buildRadar(snap: Snapshot): { board: BoardRow[]; data: unknown; 
     const carryLine = ` T-bill check: $${DEFAULTS.deposit.toLocaleString('en-US')} in 4% T-bills earns $${e.carry.toFixed(2)} over ${DEFAULTS.weeks} weeks; this plan nets $${e.net.toFixed(2)} after that carry (${e.verdict}). Sensitivity: at half the implied token value it nets $${e.netHalf.toFixed(2)} (${e.verdictHalf}); at half value and half the drop share $${e.netQuarter.toFixed(2)} (${e.verdictQuarter}).`;
     stepsText[stepsText.length - 1] = `${stepsText[stepsText.length - 1]}${carryLine}`.slice(0, 600);
     const rr = rankRanges.get(p.slug)!, sn = sensOf(p, i), fl = flagsOf(p, s.f.age);
+    const sr = stressRankOf(p, i), bp = breakPctOf(p, i), fr = fragilityOf(bp);
     board.push({
       slug: p.slug, name: p.name, rank, implied_value_usd: s.implied, farm_steps: stepsText,
       tier: TIER[b]!, category: p.category, chains: p.chains, tvl_usd: p.tvl_usd, change_7d: p.change_7d, age_years: s.f.age === null ? null : r3(s.f.age),
       token_odds: r4(s.odds), launch_value_usd: Math.round(s.cap), implied_range_p25_p75: [rg[1]!, rg[2]!], verdict: e.verdict, net_usd: Math.round(e.net * 100) / 100, net_per_hour_usd: Math.round(e.perHour * 100) / 100,
       rank_range_p10_p90: [rr.lo, rr.hi], rank_median_boot: rr.med, plan_hours: r3(e.hours), risk_flags: fl, sensitivity_ranks: sn,
+      rank_under_stress: sr, tvl_break_pct: bp, fragility: fr,
     });
     rows.push({
       s: p.slug, n: p.name, k: rank, t: TIER[b], c: p.category, h: p.chains, ch: plan.chain, v: s.implied, tv: p.tvl_usd, g: p.change_7d, a: s.f.age === null ? null : r3(s.f.age),
       o: r4(s.odds), lv: Math.round(s.cap), r: rg, vt: s.valueParts.map(([t, x]) => [t, r3(x)]), ot: s.oddsParts.map(([t, x]) => [t, r3(x)]), c0: r3(s.c0), b0: r3(s.b0),
       se: r3(s.bootSe), ose: r4(s.oddsSe), ilo: s.impliedLo, ihi: s.impliedHi, why: UNLIKELY[b] ?? null, cf: r3(s.cohortFactor),
       rr: [rr.lo, rr.med, rr.hi], sn: [sn.tvl_down_30pct, sn.growth_zero, sn.age_plus_1y], fl, hr: r3(e.hours),
+      sr, bp, fr: fr === 'sturdy' ? 'S' : fr === 'exposed' ? 'E' : 'B', on: oddsNeededOf(e, s.cap, p.tvl_usd),
       st: plan.steps.map((st) => [st.a, r4(st.gas), r3(st.cap), r4(st.fee), st.min, st.w]),
       cm: nearestComps(model, p).map((c) => [c.name, c.symbol, c.tvl, c.mcap]),
     });
@@ -124,10 +158,33 @@ export function buildRadar(snap: Snapshot): { board: BoardRow[]; data: unknown; 
       o: r4(s.odds), lv: Math.round(s.cap), r: rg, vt: s.valueParts.map(([t, x]) => [t, r3(x)]), ot: s.oddsParts.map(([t, x]) => [t, r3(x)]), c0: r3(s.c0), b0: r3(s.b0),
       se: r3(s.bootSe), ose: r4(s.oddsSe), ilo: s.impliedLo, ihi: s.impliedHi, why: UNLIKELY[b] ?? null, cf: r3(s.cohortFactor),
       rr: null, sn: null, fl: flagsOf(p, s.f.age), hr: r3(e.hours),
+      // Farm verdicts for the unlikely cohort, measured the same way as the board's: the verdict at the
+      // defaults, and the token odds the plan would need to break even — the gap between that and the
+      // fitted odds is what "unlikely" costs, in odds points, per protocol.
+      sr: null, bp: null, fr: null, on: oddsNeededOf(e, s.cap, p.tvl_usd), vd: e.verdict, net: Math.round(e.net * 100) / 100, ph: Math.round(e.perHour * 100) / 100,
       st: plan.steps.map((st) => [st.a, r4(st.gas), r3(st.cap), r4(st.fee), st.min, st.w]),
       cm: nearestComps(model, p).map((c) => [c.name, c.symbol, c.tvl, c.mcap]),
     };
   });
+  // Stress summary for the cover and the stress section: how much of the board is brittle, and the
+  // measured breaking points at both ends.
+  const breaks = board.map((r) => r.tvl_break_pct).filter((x): x is number => x !== null).sort((a, b) => a - b);
+  const stressSummary = {
+    brittle: board.filter((r) => r.fragility === 'brittle').length,
+    exposed: board.filter((r) => r.fragility === 'exposed').length,
+    sturdy: board.filter((r) => r.fragility === 'sturdy').length,
+    medianBreak: breaks.length ? Math.round(breaks[Math.floor(breaks.length / 2)]! * 10) / 10 : null,
+    top20Brittle: board.slice(0, 20).filter((r) => r.fragility === 'brittle').length,
+    mostBrittle: [...board].filter((r) => r.tvl_break_pct !== null).sort((a, b) => a.tvl_break_pct! - b.tvl_break_pct!).slice(0, 10).map((r) => ({ s: r.slug, n: r.name, k: r.rank, bp: r.tvl_break_pct, sr: r.rank_under_stress })),
+    biggestFalls: [...board].filter((r) => r.rank_under_stress > r.rank).sort((a, b) => (b.rank_under_stress - b.rank) - (a.rank_under_stress - a.rank)).slice(0, 10).map((r) => ({ s: r.slug, n: r.name, k: r.rank, bp: r.tvl_break_pct, sr: r.rank_under_stress })),
+    sturdiest: [...board].sort((a, b) => (b.tvl_break_pct ?? 999) - (a.tvl_break_pct ?? 999)).slice(0, 10).map((r) => ({ s: r.slug, n: r.name, k: r.rank, bp: r.tvl_break_pct, sr: r.rank_under_stress })),
+  };
+  const unlikelyVerdicts = {
+    farm: unlikelyRows.filter((r) => r.vd === 'FARM').length,
+    thin: unlikelyRows.filter((r) => r.vd === 'THIN').length,
+    skip: unlikelyRows.filter((r) => r.vd === 'SKIP').length,
+    hopeless: unlikelyRows.filter((r) => (r.on as number) > 1).length,
+  };
 
   const ledger = BUCKETS.map((b) => ({ k: b.k, label: b.label, note: b.note, n: counts.get(b.k)! }));
   const grid = [5, 6, 7, 8, 9, 10, 11, 12];
@@ -146,7 +203,7 @@ export function buildRadar(snap: Snapshot): { board: BoardRow[]; data: unknown; 
   };
   const data = {
     meta: { asOf: snap.as_of, source: snap.source, version: model.version, floor: snap.floor_usd, protocols: snap.protocols.length, defaults: DEFAULTS },
-    rows, unlikely: unlikelyRows, ledger, watch: snap.watchlist, fit: fitInfo,
+    rows, unlikely: unlikelyRows, ledger, watch: snap.watchlist, fit: fitInfo, stress: stressSummary, unlikelyVerdicts,
     charts: {
       comps: model.comps.map((c) => [r3(c.f.tvl), r3(c.y)]), board: rows.map((r) => [r3(Math.log10(r.tv as number)), r3(Math.log10(r.v as number))]),
       line: grid.map((x) => [x, r3(synth(x))]), band: [r3(model.resid.p10), r3(model.resid.p90)], ageBars: model.ageBars.map((a) => ({ ...a, real: r4(a.real), pred: r4(a.pred) })),

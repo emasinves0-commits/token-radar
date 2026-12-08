@@ -41,6 +41,7 @@ function strip() {
     [`AUC ${F.auc.loo.toFixed(3)}`, `odds discrimination; Brier ${o.brierLoo.toFixed(3)} vs ${o.baseLoo.toFixed(3)} base`],
     [`${kept} of ${tested}`, 'model terms kept (both held-out tests)'],
     [`${F.bootN} refits`, 'bootstrap rank ranges on every row'],
+    [`-${R.stress.medianBreak}% TVL`, `median rank breaking point (10 places)`],
   ];
   $('#evidence').innerHTML = items.map(([n, l]) => `<div class="evstat"><b>${n}</b><span>${l}</span></div>`).join('');
 }
@@ -153,8 +154,9 @@ function bars() {
 }
 
 // ---------- board
-const COLS = [['k', '#'], ['rr', 'Rank range'], ['tv', 'TVL'], ['g', '7D'], ['a', 'Age'], ['o', 'Odds'], ['lv', 'If launches'], ['v', 'Implied value'], ['net', 'Verdict / net'], ['ph', 'Net/hr']];
-const val = (r, k) => (k === 'net' ? E.get(r.s).net : k === 'ph' ? E.get(r.s).ph : k === 'rr' || k === 'rrw' ? (r.rr ? r.rr[2] - r.rr[0] : null) : r[k]);
+const COLS = [['k', '#'], ['rr', 'Rank range'], ['bp', 'Stress'], ['tv', 'TVL'], ['g', '7D'], ['a', 'Age'], ['o', 'Odds'], ['lv', 'If launches'], ['v', 'Implied value'], ['net', 'Verdict / net'], ['ph', 'Net/hr']];
+const FR = { S: 'sturdy', E: 'exposed', B: 'brittle' };
+const val = (r, k) => (k === 'net' ? E.get(r.s).net : k === 'ph' ? E.get(r.s).ph : k === 'rr' || k === 'rrw' ? (r.rr ? r.rr[2] - r.rr[0] : null) : k === 'bp' ? (r.bp === null || r.bp === undefined ? 999 : r.bp) : r[k]);
 function view() {
   const q = S.q.trim().toLowerCase();
   const src = S.tier === 'U' ? R.unlikely : R.rows;
@@ -174,6 +176,7 @@ function board() {
     return `<tr data-s="${esc(r.s)}" class="${S.sel === r.s ? 'sel' : ''}"><td><input type="checkbox" data-c="${esc(r.s)}" ${S.cmp.includes(r.s) ? 'checked' : ''} aria-label="compare ${esc(r.n)}"></td><td>${r.k}</td>
     <td class="nm">${esc(r.n)}<span class="chip ${r.t}">${TIER[r.t]}</span>${(r.fl || []).map((f) => `<span class="chip flag">${esc(f)}</span>`).join('')}<small>${esc(r.c || 'no category')} on ${esc(r.h.slice(0, 3).join(', '))}${r.h.length > 3 ? ` +${r.h.length - 3}` : ''}</small></td>
     <td>${r.rr ? `${r.rr[0]}-${r.rr[2]}<small>median ${r.rr[1]}</small>` : 'n/a'}</td>
+    <td>${r.fr ? `<span class="chip fr-${r.fr}">${FR[r.fr]}</span><small>${r.bp === null ? 'unbreakable' : `break -${r.bp}%`}</small>` : 'n/a'}</td>
     <td>${big(r.tv)}</td><td class="${cls(r.g)}">${pct(r.g)}</td><td>${yrs(r.a)}</td><td>${(r.o * 100).toFixed(0)}%</td><td>${big(r.lv)}</td>
     <td><b>${big(r.v)}</b><small>${big(r.r[1])} - ${big(r.r[2])}</small></td>
     <td><span class="chip ${e.vd}">${e.vd}</span> <span class="${cls(e.net)}">${usd(e.net)}</span></td><td class="${cls(e.ph)}">${usd(e.ph)}</td></tr>`;
@@ -187,7 +190,7 @@ function tabs() {
   $('#wkSeg').innerHTML = [13, 26, 52].map((w) => `<button data-w="${w}" class="${S.wk === w ? 'on' : ''}">${w} wk</button>`).join('');
   $('#drop').value = Math.round(S.drop * 100); $('#dropOut').textContent = `${Math.round(S.drop * 100)}%`;
 }
-function refresh() { recompute(); tabs(); head(); board(); kpis(); watchlist(); compare(); if (S.sel) detail(S.sel); }
+function refresh() { recompute(); tabs(); head(); board(); kpis(); watchlist(); compare(); unlikelyVerdicts(); if (S.sel) detail(S.sel); }
 
 // ---------- the watchlist 40: every house-list slug with its rank and verdict
 function watchlist() {
@@ -196,6 +199,34 @@ function watchlist() {
     rows.map((r) => { const e = E.get(r.s); return `<tr data-s="${esc(r.s)}"><td>${r.k}</td><td class="nm">${esc(r.n)}${(r.fl || []).map((f) => `<span class="chip flag">${esc(f)}</span>`).join('')}<small>${esc(r.c || 'no category')} on ${esc(r.h.slice(0, 3).join(', '))}</small></td><td>${r.rr ? `${r.rr[0]}-${r.rr[2]}` : 'n/a'}</td><td>${big(r.tv)}</td><td>${(r.o * 100).toFixed(0)}%</td><td><b>${big(r.v)}</b></td><td><span class="chip ${e.vd}">${e.vd}</span> <span class="${cls(e.net)}">${usd(e.net)}</span></td><td class="${cls(e.ph)}">${usd(e.ph)}</td></tr>`; }).join('')
   }</tbody></table></div><p class="foot">${rows.length} of ${R.watch.length} watchlist slugs ranked. The watchlist is the floor: the board also ranks ${R.rows.length - rows.length} earlier protocols below it, and ${R.unlikely.length} priced-but-unlikely ones are kept off the board entirely.</p>`;
   $('#watchlist').querySelector('tbody').onclick = (e) => { const tr = e.target.closest('tr[data-s]'); if (tr) detail(tr.dataset.s); };
+}
+
+// ---------- rank stress test + unlikely verdicts sections
+function stress() {
+  const st = R.stress;
+  const tbl = (rows, note) => `<table class="mini"><thead><tr><th>#</th><th style="text-align:left">Protocol</th><th>TVL break</th><th>Rank under stress</th></tr></thead><tbody>${
+    rows.map((x) => `<tr data-s="${esc(x.s)}"><td>${x.k}</td><td class="nm">${esc(x.n)}</td><td>${x.bp === null ? 'unbreakable' : `-${x.bp}%`}</td><td>${x.sr}</td></tr>`).join('')
+  }</tbody></table><p class="foot">${note}</p>`;
+  $('#stress').innerHTML = `
+  <div class="kpis" style="margin:0 0 10px">
+    <div class="kpi"><h3>Median breaking point</h3><div class="n">-${st.medianBreak}%</div><p>TVL drop that costs the median rank 10+ places, bisected per row</p></div>
+    <div class="kpi"><h3>Worst stress fall</h3><div class="n">#${st.biggestFalls[0].k} → #${st.biggestFalls[0].sr}</div><p>${esc(st.biggestFalls[0].n)} under TVL -30%, growth to zero, +1 tokenless year</p></div>
+    <div class="kpi"><h3>Brittle / exposed</h3><div class="n">${st.brittle}<small> / ${st.exposed}</small></div><p>brittle breaks under a 20% TVL drop; exposed at 20–50%</p></div>
+    <div class="kpi"><h3>Sturdy</h3><div class="n">${st.sturdy}<small>/${R.rows.length}</small></div><p>need &gt;50%, or unbreakable even at a 95% TVL collapse</p></div>
+  </div>
+  <div class="two"><div><h3 style="margin:4px 0">Biggest falls under all-against stress</h3>${tbl(st.biggestFalls, 'Rank under stress = TVL -30%, growth to zero and one more tokenless year applied together. A top rank that falls 50 places is priced on inputs the stress removes.')}</div>
+  <div><h3 style="margin:4px 0">Most brittle — smallest drop that costs 10 places</h3>${tbl(st.mostBrittle, 'A brittle rank is a coin-flip against its neighbours: the point rank overstates what the data can separate.')}</div></div>`;
+  $('#stress').querySelectorAll('tbody').forEach((tb) => { tb.onclick = (e) => { const tr = e.target.closest('tr[data-s]'); if (tr) detail(tr.dataset.s); }; });
+}
+function unlikelyVerdicts() {
+  const uv = R.unlikelyVerdicts;
+  const rows = [...R.unlikely].sort((a, b) => b.v - a.v).slice(0, 12);
+  const farmNames = R.unlikely.filter((r) => E.get(r.s).vd === 'FARM').map((r) => r.n);
+  $('#unlikelyVerdicts').innerHTML = `<p class="foot" style="margin-top:0">All ${R.unlikely.length} priced-but-unlikely protocols get the same farm arithmetic as the board: <b>${uv.farm} FARM, ${uv.thin} THIN, ${uv.skip} SKIP</b> at the defaults (${usd(R.meta.defaults.deposit)}, ${Math.round(R.meta.defaults.drop * 100)}% drop, ${R.meta.defaults.weeks} weeks).${farmNames.length ? ` The unlikely cohort is not uniformly hopeless: ${farmNames.map(esc).join(' and ')} clear${farmNames.length > 1 ? '' : 's'} FARM on fitted odds well above break-even.` : ''} For ${uv.hopeless} of them the break-even odds exceed 100% — no launch probability saves the plan. The twelve largest by implied value:</p>
+  <div class="scroll wl"><table><thead><tr><th>#</th><th style="text-align:left">Protocol</th><th>Implied value</th><th>Fitted odds</th><th>Odds needed</th><th>Gap</th><th>Verdict / net</th></tr></thead><tbody>${
+    rows.map((r) => { const e = E.get(r.s); return `<tr data-s="${esc(r.s)}"><td>${r.k}</td><td class="nm">${esc(r.n)}<small>${esc(r.why || '')}</small></td><td><b>${big(r.v)}</b></td><td>${(r.o * 100).toFixed(1)}%</td><td>${r.on > 1 ? '>100%' : `${(r.on * 100).toFixed(1)}%`}</td><td>${r.on > 1 ? 'unreachable' : `${((r.on - r.o) * 100).toFixed(1)} pts`}</td><td><span class="chip ${e.vd}">${e.vd}</span> <span class="${cls(e.net)}">${usd(e.net)}</span></td></tr>`; }).join('')
+  }</tbody></table></div><p class="foot">Odds needed = the token odds at which the plan nets exactly $0 after gas, fees and the 4% T-bill carry. Switch the board to "Priced, unlikely" for all ${R.unlikely.length} rows with plans.</p>`;
+  $('#unlikelyVerdicts').querySelector('tbody').onclick = (e) => { const tr = e.target.closest('tr[data-s]'); if (tr) detail(tr.dataset.s); };
 }
 
 // ---------- detail view
@@ -225,7 +256,10 @@ function detail(slug) {
   <div><span>TVL</span><b>${big(r.tv)}</b></div><div><span>7-day TVL</span><b class="${cls(r.g)}">${pct(r.g)}</b></div><div><span>Listed</span><b>${yrs(r.a)}</b></div></div>
   ${(r.fl || []).length ? `<p class="flags">Risk flags: ${r.fl.map((f) => `<span class="chip flag">${esc(f)}</span>`).join(' ')}</p>` : ''}
   ${r.rr ? `<h3>Rank range (${F.bootN} bootstrap refits)</h3><div class="rrbar"><i style="left:${(r.rr[0] / R.rows.length * 100).toFixed(1)}%;width:${Math.max((r.rr[2] - r.rr[0]) / R.rows.length * 100, 0.6).toFixed(1)}%"></i><b style="left:${(r.k / R.rows.length * 100).toFixed(1)}%"></b></div><p class="mu" style="font-size:11px">P10-P90 ${r.rr[0]}-${r.rr[2]}, median ${r.rr[1]}; marker = point rank ${r.k}. ${r.rr[2] - r.rr[0] >= 40 ? 'A wide band: the data cannot separate this protocol from its neighbours.' : 'A narrow band: the neighbours are separable.'}</p>` : ''}
-  ${r.sn ? `<h3>What breaks this rank</h3>${[['TVL falls 30%', r.sn[0]], ['7-day growth to zero', r.sn[1]], ['one more year, still no token', r.sn[2]]].map(([l, k2]) => `<div class="wf"><span>${l}</span><span class="wfb"><i class="${k2 > r.k ? 'dn' : ''}" style="width:${Math.round(Math.abs(k2 - r.k) / Math.max(...r.sn.map((x) => Math.abs(x - r.k)), 1) * 100)}%"></i></span><b>rank ${k2}</b><small>${k2 === r.k ? 'unchanged' : k2 > r.k ? `down ${k2 - r.k}` : `up ${r.k - k2}`}</small></div>`).join('')}<p class="mu" style="font-size:11px">One input moved at a time; every other row held at its scored value.</p>` : ''}
+  ${r.sn ? `<h3>Rank stress test — what breaks this rank</h3>
+  <div class="formula">breaking point: ${r.bp === null ? `even a 95% TVL collapse does not cost this rank 10 places` : `a TVL drop of <b>${r.bp}%</b> pushes rank ${r.k} down 10+ places`} — class <span class="chip fr-${r.fr}">${FR[r.fr]}</span> (brittle &lt;20%, exposed 20-50%, sturdy &gt;50%)<br>all-against scenario (TVL -30%, growth to zero, one more tokenless year, at once): rank ${r.sr}${r.sr === r.k ? ' (unchanged)' : ` (${r.sr > r.k ? 'down' : 'up'} ${Math.abs(r.sr - r.k)})`}</div>
+  ${[['TVL falls 30%', r.sn[0]], ['7-day growth to zero', r.sn[1]], ['one more year, still no token', r.sn[2]]].map(([l, k2]) => `<div class="wf"><span>${l}</span><span class="wfb"><i class="${k2 > r.k ? 'dn' : ''}" style="width:${Math.round(Math.abs(k2 - r.k) / Math.max(...r.sn.map((x) => Math.abs(x - r.k)), 1) * 100)}%"></i></span><b>rank ${k2}</b><small>${k2 === r.k ? 'unchanged' : k2 > r.k ? `down ${k2 - r.k}` : `up ${r.k - k2}`}</small></div>`).join('')}<p class="mu" style="font-size:11px">Breaking point bisected on TVL alone; sensitivities move one input at a time; every other row held at its scored value.</p>` : ''}
+  ${r.t === 'U' ? `<h3>What it would take</h3><div class="formula">this plan breaks even at token odds of <b>${r.on > 1 ? 'over 100% — no launch probability saves it' : `${(r.on * 100).toFixed(1)}%`}</b>; the model fits ${(r.o * 100).toFixed(1)}%${r.on > 1 ? '' : ` — a gap of ${((r.on - r.o) * 100).toFixed(1)} odds points`}. At the defaults it nets ${usd(e.net)} (${e.vd}). The cohort calibration already moved its odds ${mult(r.cf)}; the verdict is arithmetic, not a label.</div>` : ''}
   <h3>Farm economics (${usd(S.dep)}, ${Math.round(S.drop * 100)}% drop, ${S.wk} weeks)</h3>
   <div class="formula">slice = ${big(r.v)} x ${Math.round(S.drop * 100)}% x (${usd(S.dep)} / ${big(r.tv)}) = ${usd(e.exp)}<br>net = ${usd(e.exp)} - gas ${usd(e.gas)} - fees ${usd(e.fee)} - carry ${usd(e.carry)} = <b class="${cls(e.net)}">${usd(e.net)}</b><br>T-bill check: ${usd(S.dep)} at 4% for ${S.wk} weeks earns ${usd(e.carry)} risk-free; the plan nets ${usd(e.net)} after that carry.<br>${e.hrs.toFixed(1)} h of work = ${usd(e.ph)}/h: <span class="chip ${e.vd}">${e.vd}</span> (FARM needs net >= $20 and >= $10/h)<br>break-even deposit: ${breakEven(r)}</div>
   <h3>How its value is built</h3>
@@ -250,7 +284,7 @@ function compare() {
   if (!S.cmp.length) { el.innerHTML = '<p class="empty">Tick the box at the start of up to four board rows to set them side by side.</p>'; return; }
   el.innerHTML = `<div class="cmpg">${S.cmp.map((s) => {
     const r = bySlug.get(s), e = E.get(s);
-    const rows = [['Tier', TIER[r.t]], ['Rank', `${r.k}`], ['Rank range (P10-P90)', r.rr ? `${r.rr[0]}-${r.rr[2]}` : 'n/a'], ['TVL', big(r.tv)], ['7-day TVL', pct(r.g)], ['Listed', yrs(r.a)], ['Token odds', `${(r.o * 100).toFixed(1)}%`], ['If it launches', big(r.lv)], ['Implied value', big(r.v)],
+    const rows = [['Tier', TIER[r.t]], ['Rank', `${r.k}`], ['Rank range (P10-P90)', r.rr ? `${r.rr[0]}-${r.rr[2]}` : 'n/a'], ['Fragility', r.fr ? `${FR[r.fr]}${r.bp === null ? ' (unbreakable)' : ` (breaks at TVL -${r.bp}%)`}` : 'n/a'], ['Rank under stress', r.sr === null || r.sr === undefined ? 'n/a' : `${r.sr}`], ['TVL', big(r.tv)], ['7-day TVL', pct(r.g)], ['Listed', yrs(r.a)], ['Token odds', `${(r.o * 100).toFixed(1)}%`], ['Odds needed to break even', r.on > 1 ? '>100%' : `${(r.on * 100).toFixed(1)}%`], ['If it launches', big(r.lv)], ['Implied value', big(r.v)],
       ['Range P25-P75', `${big(r.r[1])} - ${big(r.r[2])}`], ['Farm chain', r.ch], ['Break-even deposit', breakEven(r)], ['Plan gas', usd(e.gas)], ['Slice', usd(e.exp)], ['Net', usd(e.net)], ['Net/hour', usd(e.ph)], ['Verdict', e.vd]];
     return `<div class="cc"><h4>${esc(r.n)}</h4>${rows.map(([a, b]) => `<div class="r"><span>${a}</span><span>${esc(b)}</span></div>`).join('')}</div>`;
   }).join('')}</div>`;
@@ -258,7 +292,7 @@ function compare() {
 
 // ---------- export
 function save(name, type, text) { const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([text], { type })); a.download = name; a.click(); URL.revokeObjectURL(a.href); }
-function rowOut(r) { const e = E.get(r.s); return { rank: r.k, slug: r.s, name: r.n, tier: TIER[r.t], category: r.c, chains: r.h.join('|'), tvl_usd: r.tv, change_7d: r.g, age_years: r.a, token_odds: r.o, launch_value_usd: r.lv, implied_value_usd: r.v, range_p25_usd: r.r[1], range_p75_usd: r.r[2], rank_range_p10: r.rr ? r.rr[0] : null, rank_range_p90: r.rr ? r.rr[2] : null, risk_flags: (r.fl || []).join('|'), verdict: e.vd, slice_usd: +e.exp.toFixed(2), net_usd: +e.net.toFixed(2), net_per_hour_usd: +e.ph.toFixed(2) }; }
+function rowOut(r) { const e = E.get(r.s); return { rank: r.k, slug: r.s, name: r.n, tier: TIER[r.t], category: r.c, chains: r.h.join('|'), tvl_usd: r.tv, change_7d: r.g, age_years: r.a, token_odds: r.o, launch_value_usd: r.lv, implied_value_usd: r.v, range_p25_usd: r.r[1], range_p75_usd: r.r[2], rank_range_p10: r.rr ? r.rr[0] : null, rank_range_p90: r.rr ? r.rr[2] : null, tvl_break_pct: r.bp, fragility: r.fr ? FR[r.fr] : null, rank_under_stress: r.sr, odds_needed: r.on, risk_flags: (r.fl || []).join('|'), verdict: e.vd, slice_usd: +e.exp.toFixed(2), net_usd: +e.net.toFixed(2), net_per_hour_usd: +e.ph.toFixed(2) }; }
 
 // ---------- wiring
 function init() {
@@ -273,7 +307,7 @@ function init() {
   $('#q').oninput = (e) => { S.q = e.target.value; board(); };
   $('#cat').onchange = (e) => { S.cat = e.target.value; board(); };
   $('#chain').onchange = (e) => { S.chain = e.target.value; board(); };
-  $('#sortSel').onchange = (e) => { S.sort = e.target.value; S.desc = S.sort !== 'k'; head(); board(); };
+  $('#sortSel').onchange = (e) => { S.sort = e.target.value; S.desc = S.sort !== 'k' && S.sort !== 'bp'; head(); board(); };
   $('#reset').onclick = () => { Object.assign(S, { tier: 'all', vd: 'all', cat: '', chain: '', q: '', sort: 'k', desc: false, dep: R.meta.defaults.deposit, drop: R.meta.defaults.drop, wk: R.meta.defaults.weeks, sel: null, cmp: [] });
     $('#q').value = ''; $('#cat').value = ''; $('#chain').value = ''; $('#sortSel').value = 'k'; $('#detail').hidden = true; refresh(); };
   $('#tbl thead').onclick = (e) => { const th = e.target.closest('th[data-k]'); if (!th) return; const k = th.dataset.k; S.desc = S.sort === k ? !S.desc : k !== 'k'; S.sort = k; const ss = $('#sortSel'); if ([...ss.options].some((o) => o.value === k)) ss.value = k; head(); board(); };
@@ -288,5 +322,5 @@ function init() {
   document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && S.sel) { S.sel = null; $('#detail').hidden = true; board(); } });
   window.addEventListener('resize', () => { scatter(); bars(); });
 }
-init(); strip(); ledger(); checks(); evidence(); scatter(); bars(); refresh();
+init(); strip(); ledger(); checks(); evidence(); scatter(); bars(); stress(); refresh();
 })();

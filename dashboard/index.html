@@ -31,7 +31,7 @@
       <select id="chain" aria-label="Chain"></select>
       <label class="sortlab">Sort <select id="sortSel" aria-label="Sort board">
         <option value="k">rank (implied value)</option><option value="ph">net per hour</option><option value="net">net dollars</option>
-        <option value="o">token odds</option><option value="tv">TVL</option><option value="rrw">rank-range width</option>
+        <option value="o">token odds</option><option value="tv">TVL</option><option value="rrw">rank-range width</option><option value="bp">fragility (TVL break %)</option>
       </select></label>
     </div>
     <div class="sandbox">
@@ -43,6 +43,14 @@
       <span class="hint">slice = implied value x drop share x (deposit / TVL); net = slice - gas - fees - 4% carry</span>
     </div>
     <div class="scroll"><table id="tbl"><thead></thead><tbody></tbody></table></div>
+  </section>
+  <section class="card" id="stressSec">
+    <h2>Rank stress test <small>every rank measured to its breaking point</small></h2>
+    <div id="stress"></div>
+  </section>
+  <section class="card">
+    <h2>Priced-but-unlikely verdicts <small>the unlikely cohort gets the same farm arithmetic — and a measured reason</small></h2>
+    <div id="unlikelyVerdicts"></div>
   </section>
   <section class="card">
     <h2>The watchlist 40 <small>the house list, every slug ranked — the floor of this radar, never its ceiling</small></h2>
@@ -64,7 +72,8 @@
     <p><b>Every pre-token protocol is priced.</b> The board ranks launch candidates (watchlist, early, off-list). A priced-but-unlikely cohort (bridges, liquid staking, exchange and versioned products) is priced with the same models and a measured cohort calibration, and shown in its own view: exchanges and wrapped products would otherwise top the board on custody TVL alone. Each launch value carries a bootstrap standard error from 200 seeded resamples of the comps.</p>
     <p><b>Implied value = launch value x odds.</b> A protocol records no token in DefiLlama's data; that is the entry's own estimate, not a prediction of when or whether one is issued. Farm verdicts net out a 4% T-bill carry, so a FARM verdict means the plan beats leaving the deposit in T-bills. Gas figures per chain are stated assumptions.</p>
     <p><b>Rank ranges</b> come from resampling the priced comps and the odds peers 200 times and refitting both models each time: the P10-P90 band of where a protocol lands. A wide band means the data cannot separate it from its neighbours, and the board says so instead of pretending the point rank is exact.</p>
-    <p><b>Sensitivity</b> answers "what breaks this rank": each detail view shows the rank a protocol would take if its TVL fell 30%, if its 7-day growth were zero, or if it ran one more year with no token — one input moved at a time, the rest of the board held still.</p>
+    <p><b>Rank stress test</b> measures "what breaks this rank" instead of sampling it: for every board row the radar bisects the smallest TVL drop that pushes the rank down 10+ places with the rest of the board held still — the row's breaking point. A rank that breaks on under a 20% TVL drop is <b>brittle</b>, 20–50% is <b>exposed</b>, over 50% (or unbreakable even at a 95% collapse) is <b>sturdy</b>. Each detail view also shows the rank under the combined all-against scenario (TVL −30%, growth to zero, one more tokenless year at once) beside the one-input-at-a-time sensitivities.</p>
+    <p><b>Unlikely verdicts</b> run the same farm arithmetic on the priced-but-unlikely cohort and state the gap in odds points: the token odds a plan would need to break even at the defaults, against the odds the model fitted. Where the needed odds exceed 100%, no launch probability saves the plan — the verdict is measured, not asserted.</p>
     <p><b>Farm plans</b> run eight steps: fund, scout, a 1% test round trip, two position steps, a weekly routine, a weekly record, and the exit. Each step states its gas, capital, fees and minutes; the verdict compares the plan's net against the same deposit in 4% T-bills, and against half-value and quarter-slice downsides.</p>
   </section>
 </main>
